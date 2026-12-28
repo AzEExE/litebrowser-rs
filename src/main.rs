@@ -36,7 +36,7 @@ use crate::webview::{
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment, ICoreWebView2_9};
@@ -277,6 +277,7 @@ struct BrowserApp {
     ram_stats: MemoryStats,
     ram_shared: Arc<Mutex<MemoryStats>>,
     ram_stop: Arc<AtomicBool>,
+    webview_browser_pid: Arc<AtomicU32>,
     status_toast: Option<(String, Instant)>,
 
     hover_target: HitTarget,
@@ -471,7 +472,8 @@ impl BrowserApp {
 
         let env = Rc::new(RefCell::new(None));
         let _ = init_webview_environment(hwnd, Rc::clone(&env));
-        let ram_stats = sample_memory_stats();
+        let webview_browser_pid = Arc::new(AtomicU32::new(0));
+        let ram_stats = sample_memory_stats(0);
         let ram_shared = Arc::new(Mutex::new(ram_stats));
         let ram_stop = Arc::new(AtomicBool::new(false));
 
@@ -479,21 +481,28 @@ impl BrowserApp {
         {
             let shared = Arc::clone(&ram_shared);
             let stop = Arc::clone(&ram_stop);
+            let wv_pid = Arc::clone(&webview_browser_pid);
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
-                let mut last_total = ram_stats.total_mb().round() as i64;
+                let mut last_pair = (
+                    ram_stats.shell_mb.round() as i64,
+                    ram_stats.webview_mb.round() as i64,
+                );
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(2500));
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let stats = sample_memory_stats();
-                    let cur_total = stats.total_mb().round() as i64;
+                    let stats = sample_memory_stats(wv_pid.load(Ordering::Relaxed));
+                    let cur_pair = (
+                        stats.shell_mb.round() as i64,
+                        stats.webview_mb.round() as i64,
+                    );
                     if let Ok(mut g) = shared.lock() {
                         *g = stats;
                     }
-                    if cur_total != last_total {
-                        last_total = cur_total;
+                    if cur_pair != last_pair {
+                        last_pair = cur_pair;
                         unsafe {
                             let _ = PostMessageW(
                                 HWND(hwnd_raw as _),
@@ -542,6 +551,7 @@ impl BrowserApp {
             ram_stats,
             ram_shared,
             ram_stop,
+            webview_browser_pid,
             status_toast: None,
             hover_target: HitTarget::None,
             hit_rects: Vec::new(),
@@ -1860,6 +1870,13 @@ impl BrowserApp {
                     controller,
                     webview,
                 } => {
+                    let mut bp_id: u32 = 0;
+                    unsafe {
+                        let _ = webview.BrowserProcessId(&mut bp_id);
+                    }
+                    if bp_id != 0 {
+                        self.webview_browser_pid.store(bp_id, Ordering::Relaxed);
+                    }
                     let bounds = self.content_rect();
                     if let Some((idx, tab)) =
                         self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == tab_id)
