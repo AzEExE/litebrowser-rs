@@ -16,10 +16,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DROPSHADOW, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_DROPSHADOW, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -104,6 +105,7 @@ struct MenuPage {
 
 struct DarkMenuState {
     hwnd: HWND,
+    owner: HWND,
     dpi: u32,
     font_ui: HFONT,
     font_small: HFONT,
@@ -156,10 +158,13 @@ impl DarkMenuState {
     }
 
     fn compute_window_rect(&self) -> RECT {
-        let mut work_h = self.scale(720);
-        let mut work_opt: Option<RECT> = None;
+        let margin = self.scale(8);
+        let mut max_bottom = self.anchor_y + self.scale(720);
+        let mut min_left = i32::MIN;
+        let mut max_right = i32::MAX;
 
         unsafe {
+            // 1. Clamp inside the monitor work area
             let mon = MonitorFromPoint(
                 POINT {
                     x: self.anchor_x,
@@ -172,32 +177,39 @@ impl DarkMenuState {
                 ..Default::default()
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                work_opt = Some(mi.rcWork);
-                work_h = (mi.rcWork.bottom - mi.rcWork.top - self.scale(24)).max(self.scale(260));
+                let work = mi.rcWork;
+                max_bottom = max_bottom.min(work.bottom - margin);
+                min_left = work.left + 4;
+                max_right = work.right - 4;
+            }
+
+            // 2. Clamp inside the browser window so the menu never overflows below it
+            //    or floats up above the toolbar when the browser is near the bottom of the screen
+            let mut owner_rc = RECT::default();
+            if GetWindowRect(self.owner, &mut owner_rc).is_ok() {
+                max_bottom = max_bottom.min(owner_rc.bottom - margin);
+                if min_left != i32::MIN {
+                    min_left = min_left.max(owner_rc.left + 4);
+                    max_right = max_right.min(owner_rc.right - 4);
+                }
             }
         }
 
-        let max_h = self.scale(720).min(work_h);
+        let top = self.anchor_y;
+        let avail_h = (max_bottom - top).max(self.scale(140));
         let w = self.width;
-        let h = self.total_content_height().min(max_h);
+        let h = self.total_content_height().min(avail_h);
 
         let mut left = if self.align_right {
             self.anchor_x - w
         } else {
             self.anchor_x
         };
-        let mut top = self.anchor_y;
-
-        if let Some(work) = work_opt {
-            if left + w > work.right - 4 {
-                left = work.right - w - 4;
-            }
-            if left < work.left + 4 {
-                left = work.left + 4;
-            }
-            if top + h > work.bottom - 4 {
-                top = (work.bottom - h - 4).max(work.top + 4);
-            }
+        if max_right != i32::MAX && left + w > max_right {
+            left = max_right - w;
+        }
+        if min_left != i32::MIN && left < min_left {
+            left = min_left;
         }
 
         RECT {
@@ -637,6 +649,7 @@ pub fn show_dark_menu(
 
         let state = Box::new(RefCell::new(DarkMenuState {
             hwnd: HWND::default(),
+            owner,
             dpi,
             font_ui,
             font_small,
