@@ -2,7 +2,7 @@ use crate::adblock_engine::AdblockService;
 use crate::config::{extract_domain, strip_tracking_parameters, AppConfig};
 use crate::dark_mode::{set_dark_mode_script, DARK_MODE_INIT_SCRIPT};
 use crate::importer::NetscapeCookie;
-use crate::pages::{render_newtab_html, render_settings_html};
+use crate::pages::{render_history_html, render_newtab_html, render_settings_html};
 use crate::vault::{
     build_autofill_script, PasswordVault, PASSWORD_CAPTURE_SCRIPT, READER_MODE_TOGGLE_SCRIPT,
 };
@@ -69,6 +69,7 @@ pub const SHORTCUT_TOGGLE_BOOKMARKS: usize = 14;
 pub const SHORTCUT_COMMAND_PALETTE: usize = 15;
 pub const SHORTCUT_READER_MODE: usize = 16;
 pub const SHORTCUT_NEW_PRIVATE_TAB: usize = 17;
+pub const SHORTCUT_HISTORY: usize = 18;
 
 /// Hardened + lean Chromium flags (0 MB extra RAM):
 /// - Strips Edge bloat, telemetry, sync, shopping, domain reliability
@@ -186,6 +187,10 @@ pub fn navigate_or_internal(
                 adblock.total_blocked(),
                 vault,
             );
+            let h = HSTRING::from(html);
+            let _ = webview.NavigateToString(&h);
+        } else if url == "lite://history" {
+            let html = render_history_html(cfg);
             let h = HSTRING::from(html);
             let _ = webview.NavigateToString(&h);
         } else if !url.is_empty() {
@@ -785,6 +790,7 @@ pub fn create_tab_webview(
                                 Some(SHORTCUT_RELOAD)
                             }
                             (true, false, false, 0x46) => Some(SHORTCUT_FIND),
+                            (true, false, false, 0x48) => Some(SHORTCUT_HISTORY),
                             (true, false, false, k) if k == VK_OEM_PLUS.0 as u32 => {
                                 Some(SHORTCUT_ZOOM_IN)
                             }
