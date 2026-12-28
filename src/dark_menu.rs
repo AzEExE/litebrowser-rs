@@ -133,14 +133,14 @@ impl DarkMenuState {
 
     fn item_height(&self, entry: &DarkMenuEntry) -> i32 {
         match entry {
-            DarkMenuEntry::Separator => self.scale(9),
-            DarkMenuEntry::Item { .. } => self.scale(30),
+            DarkMenuEntry::Separator => self.scale(7),
+            DarkMenuEntry::Item { .. } => self.scale(26),
         }
     }
 
     fn header_height(&self) -> i32 {
         if self.current_page().title.is_some() {
-            self.scale(34)
+            self.scale(32)
         } else {
             0
         }
@@ -156,16 +156,8 @@ impl DarkMenuState {
     }
 
     fn compute_window_rect(&self) -> RECT {
-        let max_h = self.scale(560);
-        let w = self.width;
-        let h = self.total_content_height().min(max_h);
-
-        let mut left = if self.align_right {
-            self.anchor_x - w
-        } else {
-            self.anchor_x
-        };
-        let mut top = self.anchor_y;
+        let mut work_h = self.scale(720);
+        let mut work_opt: Option<RECT> = None;
 
         unsafe {
             let mon = MonitorFromPoint(
@@ -180,16 +172,31 @@ impl DarkMenuState {
                 ..Default::default()
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let work = mi.rcWork;
-                if left + w > work.right - 4 {
-                    left = work.right - w - 4;
-                }
-                if left < work.left + 4 {
-                    left = work.left + 4;
-                }
-                if top + h > work.bottom - 4 {
-                    top = (work.bottom - h - 4).max(work.top + 4);
-                }
+                work_opt = Some(mi.rcWork);
+                work_h = (mi.rcWork.bottom - mi.rcWork.top - self.scale(24)).max(self.scale(260));
+            }
+        }
+
+        let max_h = self.scale(720).min(work_h);
+        let w = self.width;
+        let h = self.total_content_height().min(max_h);
+
+        let mut left = if self.align_right {
+            self.anchor_x - w
+        } else {
+            self.anchor_x
+        };
+        let mut top = self.anchor_y;
+
+        if let Some(work) = work_opt {
+            if left + w > work.right - 4 {
+                left = work.right - w - 4;
+            }
+            if left < work.left + 4 {
+                left = work.left + 4;
+            }
+            if top + h > work.bottom - 4 {
+                top = (work.bottom - h - 4).max(work.top + 4);
             }
         }
 
@@ -396,6 +403,10 @@ impl DarkMenuState {
                 let _ = DeleteObject(sp);
             }
 
+            let total_h = self.total_content_height();
+            let needs_scroll = total_h > h;
+            let right_inset = if needs_scroll { pad + self.scale(8) } else { pad };
+
             let mut cur_y = pad + hh - page.scroll_offset;
             for (i, entry) in page.entries.iter().enumerate() {
                 let ih = self.item_height(entry);
@@ -409,7 +420,7 @@ impl DarkMenuState {
                         let sp = CreatePen(PS_SOLID, 1, MENU_SEP);
                         let op = SelectObject(mem_dc, sp);
                         let _ = MoveToEx(mem_dc, pad + self.scale(6), sep_y, None);
-                        let _ = LineTo(mem_dc, w - pad - self.scale(6), sep_y);
+                        let _ = LineTo(mem_dc, w - right_inset - self.scale(6), sep_y);
                         SelectObject(mem_dc, op);
                         let _ = DeleteObject(sp);
                     }
@@ -424,7 +435,7 @@ impl DarkMenuState {
                         let row_r = RECT {
                             left: pad,
                             top: cur_y,
-                            right: w - pad,
+                            right: w - right_inset,
                             bottom: cur_y + ih,
                         };
                         if self.hovered_idx == Some(i) {
@@ -529,6 +540,35 @@ impl DarkMenuState {
                     }
                 }
                 cur_y += ih;
+            }
+
+            // Visible dark scrollbar when content overflows
+            if needs_scroll {
+                let track_top = pad + hh + self.scale(2);
+                let track_bot = h - pad - self.scale(2);
+                let track_h = (track_bot - track_top).max(12);
+                let max_scroll = (total_h - h).max(1);
+                let thumb_h = ((h as f64 / total_h as f64) * track_h as f64)
+                    .round()
+                    .clamp(self.scale(24) as f64, track_h as f64) as i32;
+                let scroll_ratio = (page.scroll_offset as f64 / max_scroll as f64).clamp(0.0, 1.0);
+                let thumb_top = track_top + ((track_h - thumb_h) as f64 * scroll_ratio).round() as i32;
+                let sb_w = self.scale(4);
+                let sb_x = w - self.scale(7);
+                let track_r = RECT {
+                    left: sb_x,
+                    top: track_top,
+                    right: sb_x + sb_w,
+                    bottom: track_bot,
+                };
+                draw_round_fill(mem_dc, track_r, rgb(34, 36, 48), sb_w);
+                let thumb_r = RECT {
+                    left: sb_x,
+                    top: thumb_top,
+                    right: sb_x + sb_w,
+                    bottom: thumb_top + thumb_h,
+                };
+                draw_round_fill(mem_dc, thumb_r, rgb(118, 122, 148), sb_w);
             }
 
             let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
