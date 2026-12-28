@@ -85,8 +85,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
     WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE,
     WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -160,6 +160,7 @@ const CMD_TOGGLE_ADBLOCK: u32 = 1009;
 const CMD_TOGGLE_ADBLOCK_SITE: u32 = 1025;
 const CMD_TOGGLE_AUTO_PIP: u32 = 1026;
 const CMD_HISTORY_TAB: u32 = 1027;
+const CMD_TOGGLE_VERTICAL_TABS: u32 = 1028;
 const CMD_ZOOM_IN: u32 = 1010;
 const CMD_ZOOM_OUT: u32 = 1011;
 const CMD_ZOOM_RESET: u32 = 1012;
@@ -288,6 +289,7 @@ struct BrowserApp {
     hover_target: HitTarget,
     hit_rects: Vec<ButtonRect>,
     last_menu_dismiss: Option<(HitTarget, Instant)>,
+    vertical_tab_scroll: i32,
 }
 
 impl BrowserApp {
@@ -562,6 +564,7 @@ impl BrowserApp {
             hover_target: HitTarget::None,
             hit_rects: Vec::new(),
             last_menu_dismiss: None,
+            vertical_tab_scroll: 0,
         });
 
         let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
@@ -616,14 +619,26 @@ impl BrowserApp {
             + self.find_bar_height()
     }
 
+    fn sidebar_width(&self) -> i32 {
+        if self.config.borrow().vertical_tabs {
+            self.scale(214)
+        } else {
+            0
+        }
+    }
+
     fn content_rect(&self) -> RECT {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
+        rc.left = self.sidebar_width();
         rc.top = self.chrome_height();
         if rc.bottom < rc.top {
             rc.bottom = rc.top;
+        }
+        if rc.right < rc.left {
+            rc.right = rc.left;
         }
         rc
     }
@@ -704,6 +719,7 @@ impl BrowserApp {
             ("Action: Soft-Sleep Background Tabs", CMD_SLEEP_BG),
             ("Action: Toggle Low-RAM Mode", CMD_LOW_RAM_MODE),
             ("Action: Toggle Reader Mode", CMD_READER_MODE),
+            ("Action: Toggle Vertical Tabs", CMD_TOGGLE_VERTICAL_TABS),
             ("Action: Open History (Ctrl+H)", CMD_HISTORY_TAB),
             ("Action: Open Settings / Import / Cookies", CMD_SETTINGS),
             ("Action: Update Adblock Filter Lists", CMD_UPDATE_ADBLOCK),
@@ -1043,6 +1059,39 @@ impl BrowserApp {
         }
         self.update_layout();
         self.repaint();
+
+        // Gently suggest Vertical Tabs on the 16th open tab, then every 3rd tab after (19, 22, 25...)
+        let tab_count = self.tabs.len();
+        let is_vertical = self.config.borrow().vertical_tabs;
+        if !is_vertical && tab_count >= 16 && (tab_count - 16) % 3 == 0 {
+            let msg = HSTRING::from(format!(
+                "You have {} tabs open.\n\nWould you like to switch to Vertical Tabs for a cleaner sidebar layout?",
+                tab_count
+            ));
+            let resp = unsafe {
+                MessageBoxW(
+                    self.hwnd,
+                    &msg,
+                    w!("Try Vertical Tabs? - LiteBrowser RS"),
+                    MB_YESNO | MB_ICONQUESTION,
+                )
+            };
+            if resp == IDYES {
+                self.toggle_vertical_tabs();
+            }
+        }
+    }
+
+    fn toggle_vertical_tabs(&mut self) {
+        let next = {
+            let mut cfg = self.config.borrow_mut();
+            cfg.vertical_tabs = !cfg.vertical_tabs;
+            cfg.save();
+            cfg.vertical_tabs
+        };
+        self.vertical_tab_scroll = 0;
+        self.update_layout();
+        self.set_toast(format!("Vertical Tabs {}", if next { "ON" } else { "OFF" }));
     }
 
     fn switch_to_tab(&mut self, index: usize) {
@@ -2376,6 +2425,7 @@ impl BrowserApp {
                 };
                 self.set_toast(format!("Auto PiP {}", if next { "ON" } else { "OFF" }));
             }
+            CMD_TOGGLE_VERTICAL_TABS => self.toggle_vertical_tabs(),
             CMD_UPDATE_ADBLOCK => self.update_adblock_lists(),
             CMD_ZOOM_IN => self.adjust_zoom(Some(0.1)),
             CMD_ZOOM_OUT => self.adjust_zoom(Some(-0.1)),
@@ -2538,7 +2588,7 @@ impl BrowserApp {
     }
 
     fn show_main_menu(&mut self, anchor: RECT) {
-        let (show_bm, low_ram, auto_pip, bm_entries, hist_entries) = {
+        let (show_bm, low_ram, auto_pip, vertical_tabs, bm_entries, hist_entries) = {
             let cfg = self.config.borrow();
             let bm: Vec<DarkMenuEntry> = cfg
                 .bookmarks
@@ -2572,6 +2622,7 @@ impl BrowserApp {
                 cfg.show_bookmarks_bar,
                 cfg.low_ram_mode,
                 cfg.auto_pip_on_tab_switch,
+                cfg.vertical_tabs,
                 bm,
                 hist,
             )
@@ -2601,6 +2652,13 @@ impl BrowserApp {
                 "Show Bookmarks Bar",
                 "Ctrl+Shift+B",
                 show_bm,
+            ),
+            DarkMenuEntry::check_item(
+                CMD_TOGGLE_VERTICAL_TABS,
+                RI_MENU,
+                "Vertical Tabs Sidebar",
+                "",
+                vertical_tabs,
             ),
             DarkMenuEntry::submenu(RI_STAR_FILL, "Bookmarks", bm_entries),
             DarkMenuEntry::item(CMD_HISTORY_TAB, RI_REFRESH, "History", "Ctrl+H"),
@@ -3018,6 +3076,24 @@ impl BrowserApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
+            let vertical_tabs = self.config.borrow().vertical_tabs;
+            if vertical_tabs {
+                let brand = format!("LiteBrowser RS  ·  {} tabs", self.tabs.len());
+                let brand_r = RECT {
+                    left: self.scale(14),
+                    top: self.scale(4),
+                    right: (ram_rect.left - self.scale(12)).max(self.scale(160)),
+                    bottom: tab_h - self.scale(4),
+                };
+                draw_text(
+                    mem_dc,
+                    &brand,
+                    brand_r,
+                    self.font_bold,
+                    COL_TEXT_MUTED,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            } else {
             // Horizontal tabs
             let drag_reserve = self.scale(48);
             let tabs_max_right =
@@ -3198,6 +3274,7 @@ impl BrowserApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             self.hit_rects.push(ButtonRect { target: HitTarget::NewTab, rect: plus_r });
+            }
 
             // 2. Navigation Bar
             let nav_top = tab_h;
@@ -3501,10 +3578,202 @@ impl BrowserApp {
             let _ = DeleteObject(mem_bmp);
             let _ = DeleteDC(mem_dc);
 
+            // Double-buffered Vertical Tabs Sidebar (when enabled)
+            if vertical_tabs && h > chrome_h {
+                let sb_w = self.sidebar_width();
+                let sb_h = h - chrome_h;
+                let sb_dc = CreateCompatibleDC(hdc);
+                let sb_bmp = CreateCompatibleBitmap(hdc, sb_w, sb_h);
+                let old_sb_bmp = SelectObject(sb_dc, sb_bmp);
+                SetBkMode(sb_dc, TRANSPARENT);
+
+                fill_solid(
+                    sb_dc,
+                    RECT { left: 0, top: 0, right: sb_w, bottom: sb_h },
+                    COL_TITLE_BG,
+                );
+                let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+                let old_pen = SelectObject(sb_dc, pen);
+                let _ = MoveToEx(sb_dc, sb_w - 1, 0, None);
+                let _ = LineTo(sb_dc, sb_w - 1, sb_h);
+                SelectObject(sb_dc, old_pen);
+                let _ = DeleteObject(pen);
+
+                let pad = self.scale(8);
+                let row_h = self.scale(32);
+                let row_gap = self.scale(4);
+                let mut sy = pad - self.vertical_tab_scroll;
+
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let tr_local = RECT {
+                        left: pad,
+                        top: sy,
+                        right: sb_w - pad,
+                        bottom: sy + row_h,
+                    };
+                    if tr_local.bottom >= 0 && tr_local.top <= sb_h {
+                        let tr_win = RECT {
+                            left: tr_local.left,
+                            top: tr_local.top + chrome_h,
+                            right: tr_local.right,
+                            bottom: tr_local.bottom + chrome_h,
+                        };
+                        let is_active = i == self.active_tab;
+                        let bg = if is_active {
+                            COL_TAB_ACTIVE
+                        } else if self.hover_target == HitTarget::Tab(i)
+                            || self.hover_target == HitTarget::TabClose(i)
+                            || self.hover_target == HitTarget::TabAudio(i)
+                        {
+                            COL_TAB_HOVER
+                        } else {
+                            COL_TAB_INACTIVE
+                        };
+                        let border_col = if is_active { COL_BORDER } else { bg };
+                        draw_rounded_pill(sb_dc, tr_local, bg, border_col, self.scale(8));
+                        self.hit_rects.push(ButtonRect { target: HitTarget::Tab(i), rect: tr_win });
+
+                        let close_sz = self.scale(18);
+                        let close_local = RECT {
+                            left: tr_local.right - close_sz - self.scale(6),
+                            top: tr_local.top + (row_h - close_sz) / 2,
+                            right: tr_local.right - self.scale(6),
+                            bottom: tr_local.top + (row_h + close_sz) / 2,
+                        };
+                        self.hit_rects.push(ButtonRect {
+                            target: HitTarget::TabClose(i),
+                            rect: RECT {
+                                left: close_local.left,
+                                top: close_local.top + chrome_h,
+                                right: close_local.right,
+                                bottom: close_local.bottom + chrome_h,
+                            },
+                        });
+
+                        let mut text_right = close_local.left - self.scale(4);
+                        if tab.is_playing_audio || tab.is_muted {
+                            let aud_local = RECT {
+                                left: close_local.left - close_sz - self.scale(2),
+                                top: close_local.top,
+                                right: close_local.left - self.scale(2),
+                                bottom: close_local.bottom,
+                            };
+                            draw_text(
+                                sb_dc,
+                                if tab.is_muted { RI_VOLUME_MUTE } else { RI_VOLUME_UP },
+                                aud_local,
+                                self.font_icon_sm,
+                                if tab.is_muted { rgb(228, 108, 108) } else { rgb(122, 184, 255) },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                            self.hit_rects.push(ButtonRect {
+                                target: HitTarget::TabAudio(i),
+                                rect: RECT {
+                                    left: aud_local.left,
+                                    top: aud_local.top + chrome_h,
+                                    right: aud_local.right,
+                                    bottom: aud_local.bottom + chrome_h,
+                                },
+                            });
+                            text_right = aud_local.left - self.scale(3);
+                        }
+
+                        let fav_sz = self.scale(15);
+                        let fav_x = tr_local.left + self.scale(8);
+                        let fav_y = tr_local.top + (row_h - fav_sz) / 2;
+                        if let Some(hbmp) = tab.favicon {
+                            draw_favicon(sb_dc, hbmp, fav_x, fav_y, fav_sz, 32);
+                        } else {
+                            let (fg, fc) = if tab.is_private {
+                                (RI_PRIVATE, rgb(186, 152, 255))
+                            } else if tab.url == "lite://downloads" {
+                                (RI_ARROW_DOWN, rgb(110, 198, 160))
+                            } else if tab.url == "lite://history" {
+                                (RI_REFRESH, rgb(146, 164, 232))
+                            } else if tab.url == "lite://settings" {
+                                (RI_LOCK, COL_TEXT_MUTED)
+                            } else {
+                                (RI_STAR_LINE, COL_TEXT_MUTED)
+                            };
+                            draw_text(
+                                sb_dc,
+                                fg,
+                                RECT { left: fav_x, top: fav_y, right: fav_x + fav_sz, bottom: fav_y + fav_sz },
+                                self.font_icon_sm,
+                                fc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+
+                        let text_r = RECT {
+                            left: fav_x + fav_sz + self.scale(6),
+                            top: tr_local.top + self.scale(1),
+                            right: text_right,
+                            bottom: tr_local.bottom - self.scale(1),
+                        };
+                        draw_text(
+                            sb_dc,
+                            &tab.display_title(),
+                            text_r,
+                            if is_active { self.font_bold } else { self.font_small },
+                            if is_active { COL_TEXT } else { COL_TEXT_MUTED },
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        draw_text(
+                            sb_dc,
+                            RI_CLOSE,
+                            close_local,
+                            self.font_icon_sm,
+                            if self.hover_target == HitTarget::TabClose(i) { COL_TEXT } else { COL_TEXT_MUTED },
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                    sy += row_h + row_gap;
+                }
+
+                // "+ New Tab" button at bottom of vertical tab list
+                let new_local = RECT {
+                    left: pad,
+                    top: sy + self.scale(2),
+                    right: sb_w - pad,
+                    bottom: sy + self.scale(2) + row_h,
+                };
+                if new_local.bottom >= 0 && new_local.top <= sb_h {
+                    let nb_bg = if self.hover_target == HitTarget::NewTab {
+                        COL_TAB_HOVER
+                    } else {
+                        COL_PILL_BG
+                    };
+                    draw_rounded_pill(sb_dc, new_local, nb_bg, COL_BORDER, self.scale(8));
+                    draw_text(
+                        sb_dc,
+                        "+  New Tab",
+                        new_local,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::NewTab,
+                        rect: RECT {
+                            left: new_local.left,
+                            top: new_local.top + chrome_h,
+                            right: new_local.right,
+                            bottom: new_local.bottom + chrome_h,
+                        },
+                    });
+                }
+
+                let _ = BitBlt(hdc, 0, chrome_h, sb_w, sb_h, sb_dc, 0, 0, SRCCOPY);
+                SelectObject(sb_dc, old_sb_bmp);
+                let _ = DeleteObject(sb_bmp);
+                let _ = DeleteDC(sb_dc);
+            }
+
             if h > chrome_h {
                 fill_solid(
                     hdc,
-                    RECT { left: 0, top: chrome_h, right: w, bottom: h },
+                    RECT { left: self.sidebar_width(), top: chrome_h, right: w, bottom: h },
                     COL_TITLE_BG,
                 );
             }
@@ -3898,6 +4167,28 @@ unsafe extern "system" fn wnd_proc(
                     app.update_omnibox_suggestions();
                 } else if code == EN_KILLFOCUS {
                     let _ = ShowWindow(app.suggest_popup, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if app.config.borrow().vertical_tabs {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt.x < app.sidebar_width() && pt.y >= app.chrome_height() {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let visible_h = (rc.bottom - app.chrome_height()).max(60);
+                    let total_h = (app.tabs.len() as i32 + 1) * app.scale(36) + app.scale(24);
+                    let max_scroll = (total_h - visible_h).max(0);
+                    app.vertical_tab_scroll =
+                        (app.vertical_tab_scroll - (delta / 120) * app.scale(36))
+                            .clamp(0, max_scroll);
+                    app.repaint();
                 }
             }
             LRESULT(0)
