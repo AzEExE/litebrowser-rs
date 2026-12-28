@@ -12,15 +12,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassW, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_DROPSHADOW, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -116,6 +117,8 @@ struct DarkMenuState {
     width: i32,
     pages: Vec<MenuPage>,
     hovered_idx: Option<usize>,
+    dragging_scrollbar: bool,
+    hover_scrollbar: bool,
     selected_cmd: u32,
     done: bool,
 }
@@ -234,6 +237,29 @@ impl DarkMenuState {
             );
             let _ = InvalidateRect(self.hwnd, None, false);
         }
+    }
+
+    fn is_in_scrollbar(&self, x: i32, client_w: i32, client_h: i32) -> bool {
+        self.total_content_height() > client_h && x >= client_w - self.scale(14)
+    }
+
+    fn scroll_to_y(&mut self, y: i32, client_h: i32) {
+        let total_h = self.total_content_height();
+        if total_h <= client_h {
+            return;
+        }
+        let pad = self.scale(6);
+        let hh = self.header_height();
+        let track_top = pad + hh + self.scale(2);
+        let track_bot = client_h - pad - self.scale(2);
+        let track_h = (track_bot - track_top).max(12);
+        let thumb_h = ((client_h as f64 / total_h as f64) * track_h as f64)
+            .round()
+            .clamp(self.scale(24) as f64, track_h as f64) as i32;
+        let usable = (track_h - thumb_h).max(1);
+        let ratio = ((y - track_top - thumb_h / 2) as f64 / usable as f64).clamp(0.0, 1.0);
+        let max_scroll = (total_h - client_h).max(1);
+        self.current_page_mut().scroll_offset = (ratio * max_scroll as f64).round() as i32;
     }
 
     fn hit_test(&self, _x: i32, y: i32) -> Option<usize> {
@@ -554,7 +580,7 @@ impl DarkMenuState {
                 cur_y += ih;
             }
 
-            // Visible dark scrollbar when content overflows
+            // Visible clickable/draggable dark scrollbar when content overflows
             if needs_scroll {
                 let track_top = pad + hh + self.scale(2);
                 let track_bot = h - pad - self.scale(2);
@@ -565,8 +591,8 @@ impl DarkMenuState {
                     .clamp(self.scale(24) as f64, track_h as f64) as i32;
                 let scroll_ratio = (page.scroll_offset as f64 / max_scroll as f64).clamp(0.0, 1.0);
                 let thumb_top = track_top + ((track_h - thumb_h) as f64 * scroll_ratio).round() as i32;
-                let sb_w = self.scale(4);
-                let sb_x = w - self.scale(7);
+                let sb_w = self.scale(6);
+                let sb_x = w - self.scale(9);
                 let track_r = RECT {
                     left: sb_x,
                     top: track_top,
@@ -574,13 +600,20 @@ impl DarkMenuState {
                     bottom: track_bot,
                 };
                 draw_round_fill(mem_dc, track_r, rgb(34, 36, 48), sb_w);
+                let thumb_col = if self.dragging_scrollbar {
+                    MENU_ACCENT
+                } else if self.hover_scrollbar {
+                    rgb(154, 158, 186)
+                } else {
+                    rgb(112, 116, 142)
+                };
                 let thumb_r = RECT {
                     left: sb_x,
                     top: thumb_top,
                     right: sb_x + sb_w,
                     bottom: thumb_top + thumb_h,
                 };
-                draw_round_fill(mem_dc, thumb_r, rgb(118, 122, 148), sb_w);
+                draw_round_fill(mem_dc, thumb_r, thumb_col, sb_w);
             }
 
             let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -664,6 +697,8 @@ pub fn show_dark_menu(
                 scroll_offset: 0,
             }],
             hovered_idx: None,
+            dragging_scrollbar: false,
+            hover_scrollbar: false,
             selected_cmd: 0,
             done: false,
         }));
@@ -748,17 +783,42 @@ extern "system" fn dark_menu_wnd_proc(
                 state_cell.borrow().paint();
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let cw = rc.right - rc.left;
+                let ch = rc.bottom - rc.top;
+                let mut st = state_cell.borrow_mut();
+                if st.is_in_scrollbar(x, cw, ch) {
+                    st.dragging_scrollbar = true;
+                    st.hovered_idx = None;
+                    st.scroll_to_y(y, ch);
+                    SetCapture(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let cw = rc.right - rc.left;
+                let ch = rc.bottom - rc.top;
                 let changed = {
                     let mut st = state_cell.borrow_mut();
-                    let next = st.hit_test(x, y);
-                    if next != st.hovered_idx {
-                        st.hovered_idx = next;
+                    if st.dragging_scrollbar {
+                        st.scroll_to_y(y, ch);
                         true
                     } else {
-                        false
+                        let in_sb = st.is_in_scrollbar(x, cw, ch);
+                        let next = if in_sb { None } else { st.hit_test(x, y) };
+                        let chg = next != st.hovered_idx || in_sb != st.hover_scrollbar;
+                        st.hovered_idx = next;
+                        st.hover_scrollbar = in_sb;
+                        chg
                     }
                 };
                 if changed {
@@ -769,6 +829,25 @@ extern "system" fn dark_menu_wnd_proc(
             WM_LBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let was_drag = {
+                    let mut st = state_cell.borrow_mut();
+                    if st.dragging_scrollbar {
+                        st.dragging_scrollbar = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_drag {
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if state_cell.borrow().is_in_scrollbar(x, rc.right - rc.left, rc.bottom - rc.top) {
+                    return LRESULT(0);
+                }
                 let hit = state_cell.borrow().hit_test(x, y);
                 if let Some(idx) = hit {
                     state_cell.borrow_mut().activate_index(idx);
