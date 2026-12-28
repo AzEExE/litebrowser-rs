@@ -1,5 +1,6 @@
 use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Controller};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabState {
@@ -22,8 +23,19 @@ pub struct Tab {
     pub is_playing_audio: bool,
     pub is_muted: bool,
     pub is_private: bool,
+    pub favicon: Option<HBITMAP>,
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if let Some(hbmp) = self.favicon.take() {
+            unsafe {
+                let _ = DeleteObject(hbmp);
+            }
+        }
+    }
 }
 
 impl Tab {
@@ -42,9 +54,19 @@ impl Tab {
             is_playing_audio: false,
             is_muted: false,
             is_private: false,
+            favicon: None,
             controller: None,
             webview: None,
         }
+    }
+
+    pub fn set_favicon(&mut self, next: Option<HBITMAP>) {
+        if let Some(old) = self.favicon.take() {
+            unsafe {
+                let _ = DeleteObject(old);
+            }
+        }
+        self.favicon = next;
     }
 
     pub fn display_title(&self) -> String {
