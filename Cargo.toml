@@ -2,7 +2,7 @@
 name = "litebrowser-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-low-RAM native Windows 11 browser powered by Rust, WebView2, and adblock-rust"
+description = "Low-RAM native Windows 11 browser powered by Rust, WebView2, and adblock-rust"
 
 [dependencies]
 adblock = { version = "0.14", features = ["embedded-domain-resolver"] }
