@@ -65,8 +65,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_RETURN,
-    VK_SHIFT, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT,
+    VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -80,12 +80,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
     LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
     SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SIZE,
-    WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // Embedded Remix Icon 4.6.0 TrueType font
@@ -3786,23 +3786,64 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
+            if state != WA_INACTIVE && !minimized {
+                let focused = GetFocus();
+                if focused != app.omnibox
+                    && focused != app.find_edit
+                    && focused != app.palette_edit
+                {
+                    app.focus_active_webview();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            app.focus_active_webview();
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            match (ctrl, shift, wparam.0 as u32) {
-                (true, false, 0x54) => app.handle_shortcut(SHORTCUT_NEW_TAB),
-                (true, true, 0x4E) => app.handle_shortcut(SHORTCUT_NEW_PRIVATE_TAB),
-                (true, false, 0x57) => app.handle_shortcut(SHORTCUT_CLOSE_TAB),
-                (true, false, 0x4C) => app.handle_shortcut(SHORTCUT_FOCUS_OMNIBOX),
-                (true, true, 0x54) => app.handle_shortcut(SHORTCUT_REOPEN_TAB),
-                (true, false, 0x4B) | (true, true, 0x50) => {
+            let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            match (ctrl, shift, alt, wparam.0 as u32) {
+                (true, false, false, 0x54) => app.handle_shortcut(SHORTCUT_NEW_TAB),
+                (true, true, false, 0x4E) => app.handle_shortcut(SHORTCUT_NEW_PRIVATE_TAB),
+                (true, false, false, 0x57) => app.handle_shortcut(SHORTCUT_CLOSE_TAB),
+                (true, false, false, 0x4C) => app.handle_shortcut(SHORTCUT_FOCUS_OMNIBOX),
+                (true, true, false, 0x54) => app.handle_shortcut(SHORTCUT_REOPEN_TAB),
+                (true, false, false, 0x4B) | (true, true, false, 0x50) => {
                     app.handle_shortcut(SHORTCUT_COMMAND_PALETTE)
                 }
-                (true, false, k) if k == VK_TAB.0 as u32 => app.handle_shortcut(SHORTCUT_NEXT_TAB),
-                (true, true, k) if k == VK_TAB.0 as u32 => app.handle_shortcut(SHORTCUT_PREV_TAB),
-                (true, false, 0x46) => app.handle_shortcut(SHORTCUT_FIND),
-                (true, false, 0x48) => app.handle_shortcut(SHORTCUT_HISTORY),
-                (false, false, k) if k == VK_F5.0 as u32 => app.handle_shortcut(SHORTCUT_RELOAD),
+                (true, false, false, k) if k == VK_TAB.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_NEXT_TAB)
+                }
+                (true, true, false, k) if k == VK_TAB.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_PREV_TAB)
+                }
+                (true, false, false, 0x52) => app.handle_shortcut(SHORTCUT_RELOAD),
+                (false, false, false, k) if k == VK_F5.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_RELOAD)
+                }
+                (true, false, false, 0x46) => app.handle_shortcut(SHORTCUT_FIND),
+                (true, false, false, 0x48) => app.handle_shortcut(SHORTCUT_HISTORY),
+                (true, true, false, 0x42) => app.handle_shortcut(SHORTCUT_TOGGLE_BOOKMARKS),
+                (true, false, true, 0x52) => app.handle_shortcut(SHORTCUT_READER_MODE),
+                (true, false, false, k) if k == VK_OEM_PLUS.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_ZOOM_IN)
+                }
+                (true, false, false, k) if k == VK_OEM_MINUS.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_ZOOM_OUT)
+                }
+                (true, false, false, 0x30) => app.handle_shortcut(SHORTCUT_ZOOM_RESET),
+                (false, false, true, k) if k == VK_LEFT.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_BACK)
+                }
+                (false, false, true, k) if k == VK_RIGHT.0 as u32 => {
+                    app.handle_shortcut(SHORTCUT_FORWARD)
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -3906,6 +3947,26 @@ unsafe extern "system" fn omnibox_subclass_proc(
             }
             if ctrl && vk == 0x41 {
                 SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
+                return LRESULT(0);
+            }
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let global_sc = match (ctrl, shift, vk as u32) {
+                (true, false, 0x54) => Some(SHORTCUT_NEW_TAB),
+                (true, true, 0x54) => Some(SHORTCUT_REOPEN_TAB),
+                (true, true, 0x4E) => Some(SHORTCUT_NEW_PRIVATE_TAB),
+                (true, false, 0x57) => Some(SHORTCUT_CLOSE_TAB),
+                (true, false, 0x48) => Some(SHORTCUT_HISTORY),
+                (true, false, 0x4B) | (true, true, 0x50) => Some(SHORTCUT_COMMAND_PALETTE),
+                (true, false, 0x4C) => Some(SHORTCUT_FOCUS_OMNIBOX),
+                (true, false, 0x52) => Some(SHORTCUT_RELOAD),
+                (false, false, k) if k == VK_F5.0 as u32 => Some(SHORTCUT_RELOAD),
+                (true, false, k) if k == VK_TAB.0 as u32 => Some(SHORTCUT_NEXT_TAB),
+                (true, true, k) if k == VK_TAB.0 as u32 => Some(SHORTCUT_PREV_TAB),
+                (true, true, 0x42) => Some(SHORTCUT_TOGGLE_BOOKMARKS),
+                _ => None,
+            };
+            if let Some(sc) = global_sc {
+                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(sc), LPARAM(0));
                 return LRESULT(0);
             }
             if ctrl && vk == 0x4B {
