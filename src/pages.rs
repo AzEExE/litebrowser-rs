@@ -698,3 +698,203 @@ pub fn render_settings_html(
 </html>"##
     )
 }
+
+pub fn render_history_html(cfg: &AppConfig) -> String {
+    let total = cfg.history.len();
+    let mut rows = String::new();
+    for h in &cfg.history {
+        let title = escape_html(if h.title.is_empty() { &h.url } else { &h.title });
+        let url_esc = escape_html(&h.url);
+        let domain = escape_html(&extract_domain(&h.url));
+        let url_json = serde_json::to_string(&h.url).unwrap_or_else(|_| "\"\"".to_string());
+        let search_blob = escape_html(&format!(
+            "{} {}",
+            h.title.to_lowercase(),
+            h.url.to_lowercase()
+        ));
+        rows.push_str(&format!(
+            r#"<div class="item" data-search="{search_blob}" data-ts="{ts}" onclick='openItem({url_json}, event)'>
+                <div class="time" data-ts="{ts}"></div>
+                <div class="meta">
+                    <div class="title">{title}</div>
+                    <div class="url">{domain} &mdash; {url_esc}</div>
+                </div>
+                <button class="del" title="Remove from history" onclick='event.stopPropagation(); deleteItem({url_json})'>&times;</button>
+            </div>"#,
+            ts = h.timestamp
+        ));
+    }
+
+    if rows.is_empty() {
+        rows.push_str(r#"<div class="empty">No browsing history yet.</div>"#);
+    }
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>History</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background: #101016;
+    color: #ececf4;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    padding: 28px 24px 60px;
+  }}
+  .wrap {{ max-width: 860px; margin: 0 auto; }}
+  .head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+  }}
+  h1 {{ font-size: 22px; font-weight: 600; }}
+  .count {{ color: #9496a8; font-size: 13px; margin-left: 8px; font-weight: 400; }}
+  .toolbar {{
+    display: flex;
+    gap: 10px;
+    margin-bottom: 18px;
+  }}
+  .search {{
+    flex: 1;
+    background: #181922;
+    border: 1px solid #2e3040;
+    border-radius: 10px;
+    color: #ececf4;
+    font-size: 14px;
+    padding: 10px 14px;
+    outline: none;
+  }}
+  .search:focus {{ border-color: #684ee0; }}
+  .danger {{
+    background: #3a1c24;
+    border: 1px solid #6b2532;
+    color: #ff8e99;
+    border-radius: 10px;
+    padding: 0 16px;
+    font-size: 13px;
+    cursor: pointer;
+  }}
+  .danger:hover {{ background: #4d222d; }}
+  .list {{
+    background: #181922;
+    border: 1px solid #2a2c3c;
+    border-radius: 12px;
+    overflow: hidden;
+  }}
+  .item {{
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 14px;
+    border-bottom: 1px solid #232533;
+    cursor: pointer;
+  }}
+  .item:last-child {{ border-bottom: none; }}
+  .item:hover {{ background: #222434; }}
+  .time {{
+    width: 64px;
+    flex-shrink: 0;
+    color: #84869a;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .meta {{ flex: 1; min-width: 0; }}
+  .title {{
+    font-size: 14px;
+    color: #ececf4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .url {{
+    font-size: 12px;
+    color: #84869a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }}
+  .del {{
+    background: transparent;
+    border: none;
+    color: #84869a;
+    font-size: 18px;
+    line-height: 1;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }}
+  .del:hover {{ background: #3a1c24; color: #ff8e99; }}
+  .empty {{
+    padding: 40px 20px;
+    text-align: center;
+    color: #84869a;
+    font-size: 14px;
+  }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <h1>History <span class="count" id="cnt">({total} entries)</span></h1>
+    </div>
+    <div class="toolbar">
+      <input id="q" class="search" type="search" placeholder="Search history by title or URL... (Ctrl+Click to open in new tab)" autofocus oninput="filterList()" />
+      <button class="danger" onclick="clearAll()">Clear All</button>
+    </div>
+    <div class="list" id="list">{rows}</div>
+  </div>
+  <script>
+    function post(msg) {{ window.chrome.webview.postMessage(JSON.stringify(msg)); }}
+    function openItem(url, ev) {{
+      if (ev && (ev.ctrlKey || ev.metaKey || ev.button === 1)) {{
+        post({{ type: 'open_new_tab', url }});
+      }} else {{
+        post({{ type: 'navigate', value: url }});
+      }}
+    }}
+    function deleteItem(url) {{
+      post({{ type: 'delete_history_entry', url }});
+    }}
+    function clearAll() {{
+      if (confirm('Clear all browsing history?')) {{
+        post({{ type: 'clear_history' }});
+      }}
+    }}
+    function filterList() {{
+      const q = (document.getElementById('q').value || '').trim().toLowerCase();
+      let shown = 0;
+      document.querySelectorAll('.item').forEach(el => {{
+        const hay = el.getAttribute('data-search') || '';
+        const ok = !q || hay.includes(q);
+        el.style.display = ok ? 'flex' : 'none';
+        if (ok) shown++;
+      }});
+      document.getElementById('cnt').textContent = '(' + shown + ' entries)';
+    }}
+    (function formatTimes() {{
+      const now = new Date();
+      const todayKey = now.toDateString();
+      document.querySelectorAll('.time').forEach(el => {{
+        const ts = parseInt(el.getAttribute('data-ts') || '0', 10);
+        if (!ts) {{ el.textContent = ''; return; }}
+        const d = new Date(ts * 1000);
+        if (d.toDateString() === todayKey) {{
+          el.textContent = d.toLocaleTimeString([], {{ hour: '2-digit', minute: '2-digit' }});
+        }} else {{
+          el.textContent = d.toLocaleDateString([], {{ month: 'short', day: 'numeric' }});
+        }}
+      }});
+    }})();
+  </script>
+</body>
+</html>"##
+    )
+}
