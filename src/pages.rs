@@ -946,3 +946,270 @@ pub fn render_history_html(cfg: &AppConfig) -> String {
 </html>"##
     )
 }
+
+fn format_bytes(b: u64) -> String {
+    if b >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.0} KB", b as f64 / 1024.0)
+    } else {
+        format!("{} B", b)
+    }
+}
+
+pub fn render_downloads_html(cfg: &AppConfig) -> String {
+    let total = cfg.downloads.len();
+    let mut rows = String::new();
+
+    for dl in &cfg.downloads {
+        let fname = escape_html(&dl.filename);
+        let url_esc = escape_html(&dl.url);
+        let path_json = serde_json::to_string(&dl.path).unwrap_or_else(|_| "\"\"".to_string());
+        let search_blob = escape_html(&format!(
+            "{} {}",
+            dl.filename.to_lowercase(),
+            dl.url.to_lowercase()
+        ));
+
+        let (badge_cls, badge_txt, progress_html) = match dl.state.as_str() {
+            "downloading" => {
+                let pct = if dl.total_bytes > 0 {
+                    ((dl.received_bytes as f64 / dl.total_bytes as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let sub = if dl.total_bytes > 0 {
+                    format!(
+                        "{} / {} ({:.0}%)",
+                        format_bytes(dl.received_bytes),
+                        format_bytes(dl.total_bytes),
+                        pct
+                    )
+                } else {
+                    format!("{} downloaded", format_bytes(dl.received_bytes))
+                };
+                (
+                    "badge-dl",
+                    "Downloading",
+                    format!(
+                        r#"<div class="bar"><div class="fill" style="width:{:.1}%"></div></div><div class="sub">{sub}</div>"#,
+                        pct
+                    ),
+                )
+            }
+            "interrupted" => (
+                "badge-err",
+                "Interrupted",
+                format!(r#"<div class="sub">Download canceled or interrupted</div>"#),
+            ),
+            _ => {
+                let sz = if dl.total_bytes > 0 {
+                    format_bytes(dl.total_bytes)
+                } else if dl.received_bytes > 0 {
+                    format_bytes(dl.received_bytes)
+                } else {
+                    "Saved".to_string()
+                };
+                (
+                    "badge-ok",
+                    "Completed",
+                    format!(r#"<div class="sub">{sz} &mdash; {url_esc}</div>"#),
+                )
+            }
+        };
+
+        let open_btn = if dl.state == "completed" {
+            format!(
+                r#"<button class="act" onclick='openFile({path_json})'>Open</button>
+                   <button class="act" onclick='showFolder({path_json})'>Folder</button>"#
+            )
+        } else {
+            String::new()
+        };
+
+        rows.push_str(&format!(
+            r#"<div class="item" data-search="{search_blob}">
+                <div class="meta">
+                    <div class="top-row">
+                        <span class="title">{fname}</span>
+                        <span class="badge {badge_cls}">{badge_txt}</span>
+                    </div>
+                    {progress_html}
+                </div>
+                <div class="actions">
+                    {open_btn}
+                    <button class="del" title="Remove" onclick='deleteDl({id})'>&times;</button>
+                </div>
+            </div>"#,
+            id = dl.id
+        ));
+    }
+
+    if rows.is_empty() {
+        rows.push_str(r#"<div class="empty">No downloads yet. Press Ctrl+J anytime to open Downloads.</div>"#);
+    }
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Downloads</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background: #101016;
+    color: #ececf4;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    padding: 28px 24px 60px;
+  }}
+  .wrap {{ max-width: 860px; margin: 0 auto; }}
+  .head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+  }}
+  h1 {{ font-size: 22px; font-weight: 600; }}
+  .count {{ color: #9496a8; font-size: 13px; margin-left: 8px; font-weight: 400; }}
+  .toolbar {{ display: flex; gap: 10px; margin-bottom: 18px; }}
+  .search {{
+    flex: 1;
+    background: #181922;
+    border: 1px solid #2e3040;
+    border-radius: 10px;
+    color: #ececf4;
+    font-size: 14px;
+    padding: 10px 14px;
+    outline: none;
+  }}
+  .search:focus {{ border-color: #684ee0; }}
+  .danger {{
+    background: #3a1c24;
+    border: 1px solid #6b2532;
+    color: #ff8e99;
+    border-radius: 10px;
+    padding: 0 16px;
+    font-size: 13px;
+    cursor: pointer;
+  }}
+  .danger:hover {{ background: #4d222d; }}
+  .list {{
+    background: #181922;
+    border: 1px solid #2a2c3c;
+    border-radius: 12px;
+    overflow: hidden;
+  }}
+  .item {{
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 16px;
+    border-bottom: 1px solid #232533;
+  }}
+  .item:last-child {{ border-bottom: none; }}
+  .meta {{ flex: 1; min-width: 0; }}
+  .top-row {{ display: flex; align-items: center; gap: 10px; }}
+  .title {{
+    font-size: 14px;
+    font-weight: 500;
+    color: #ececf4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .badge {{
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    flex-shrink: 0;
+  }}
+  .badge-ok {{ background: rgba(30,140,94,0.22); color: #5ce0a8; }}
+  .badge-dl {{ background: rgba(104,78,224,0.25); color: #a898ff; }}
+  .badge-err {{ background: rgba(216,36,48,0.22); color: #ff8e99; }}
+  .sub {{
+    font-size: 12px;
+    color: #84869a;
+    margin-top: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .bar {{
+    height: 5px;
+    background: #252736;
+    border-radius: 99px;
+    margin-top: 8px;
+    overflow: hidden;
+  }}
+  .fill {{
+    height: 100%;
+    background: linear-gradient(90deg, #684ee0, #36c98e);
+    border-radius: 99px;
+  }}
+  .actions {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
+  .act {{
+    background: #242636;
+    border: 1px solid #34374c;
+    color: #ececf4;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12px;
+    cursor: pointer;
+  }}
+  .act:hover {{ background: #2f3246; }}
+  .del {{
+    background: transparent;
+    border: none;
+    color: #84869a;
+    font-size: 18px;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    cursor: pointer;
+  }}
+  .del:hover {{ background: #3a1c24; color: #ff8e99; }}
+  .empty {{
+    padding: 44px 20px;
+    text-align: center;
+    color: #84869a;
+    font-size: 14px;
+  }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <h1>Downloads <span class="count" id="cnt">({total} items)</span></h1>
+    </div>
+    <div class="toolbar">
+      <input id="q" class="search" type="search" placeholder="Search downloads by file name or URL..." autofocus oninput="filterList()" />
+      <button class="danger" onclick="clearAll()">Clear List</button>
+    </div>
+    <div class="list">{rows}</div>
+  </div>
+  <script>
+    function post(msg) {{ window.chrome.webview.postMessage(JSON.stringify(msg)); }}
+    function openFile(path) {{ post({{ type: 'open_download_file', path }}); }}
+    function showFolder(path) {{ post({{ type: 'show_download_folder', path }}); }}
+    function deleteDl(id) {{ post({{ type: 'delete_download_entry', id }}); }}
+    function clearAll() {{ post({{ type: 'clear_downloads' }}); }}
+    function filterList() {{
+      const q = (document.getElementById('q').value || '').trim().toLowerCase();
+      let shown = 0;
+      document.querySelectorAll('.item').forEach(el => {{
+        const hay = el.getAttribute('data-search') || '';
+        const ok = !q || hay.includes(q);
+        el.style.display = ok ? 'flex' : 'none';
+        if (ok) shown++;
+      }});
+      document.getElementById('cnt').textContent = '(' + shown + ' items)';
+    }}
+  </script>
+</body>
+</html>"##
+    )
+}
