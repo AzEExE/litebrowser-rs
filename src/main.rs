@@ -51,12 +51,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RemoveFontMemResourceEx,
-    RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM,
-    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-    SRCCOPY, TRANSPARENT,
+    DrawTextW, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, LineTo, MonitorFromPoint,
+    MoveToEx, RemoveFontMemResourceEx, RoundRect, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -71,21 +71,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsZoomed, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT, EN_CHANGE, EN_KILLFOCUS,
-    ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsZoomed, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT, EN_CHANGE,
+    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
     LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
     SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // Embedded Remix Icon 4.6.0 TrueType font
@@ -913,7 +914,7 @@ impl BrowserApp {
                     navigate_or_internal(
                         wv,
                         &tab.url,
-                        &self.config.borrow(),
+                        &mut self.config.borrow_mut(),
                         &self.adblock.borrow(),
                         &self.vault.borrow(),
                     );
@@ -1295,7 +1296,7 @@ impl BrowserApp {
                 navigate_or_internal(
                     wv,
                     &url,
-                    &self.config.borrow(),
+                    &mut self.config.borrow_mut(),
                     &self.adblock.borrow(),
                     &self.vault.borrow(),
                 );
@@ -3408,6 +3409,28 @@ impl BrowserApp {
         );
         self.hit_rects.push(ButtonRect { target, rect });
     }
+    fn save_window_state(&self) {
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                let is_max =
+                    wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || IsZoomed(self.hwnd).as_bool();
+                let nr = wp.rcNormalPosition;
+                let w = (nr.right - nr.left).max(640);
+                let h = (nr.bottom - nr.top).max(480);
+                let mut cfg = self.config.borrow_mut();
+                cfg.window_maximized = is_max;
+                cfg.window_x = nr.left;
+                cfg.window_y = nr.top;
+                cfg.window_w = w;
+                cfg.window_h = h;
+                cfg.save();
+            }
+        }
+    }
 }
 
 impl Drop for BrowserApp {
@@ -3491,15 +3514,40 @@ fn main() {
         };
         RegisterClassW(&popup_wc);
 
+        let init_cfg = AppConfig::load();
+        let win_w = init_cfg.window_w.max(640);
+        let win_h = init_cfg.window_h.max(480);
+        let (win_x, win_y) = if init_cfg.window_x != i32::MIN && init_cfg.window_y != i32::MIN {
+            let pt = POINT {
+                x: init_cfg.window_x + 40,
+                y: init_cfg.window_y + 40,
+            };
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let work = mi.rcWork;
+                let cx = init_cfg.window_x.clamp(work.left, (work.right - 200).max(work.left));
+                let cy = init_cfg.window_y.clamp(work.top, (work.bottom - 120).max(work.top));
+                (cx, cy)
+            } else {
+                (CW_USEDEFAULT, CW_USEDEFAULT)
+            }
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+
         let hwnd = CreateWindowExW(
             Default::default(),
             class_name,
             w!("LiteBrowser RS"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1280,
-            820,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             hinstance,
@@ -3541,7 +3589,14 @@ fn main() {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
         );
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(
+            hwnd,
+            if init_cfg.window_maximized {
+                SW_MAXIMIZE
+            } else {
+                SW_SHOW
+            },
+        );
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -3849,6 +3904,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            app.save_window_state();
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
