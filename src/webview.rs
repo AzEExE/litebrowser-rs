@@ -171,13 +171,14 @@ pub fn init_webview_environment(
 pub fn navigate_or_internal(
     webview: &ICoreWebView2,
     url: &str,
-    cfg: &AppConfig,
+    cfg: &mut AppConfig,
     adblock: &AdblockService,
     vault: &PasswordVault,
 ) {
     unsafe {
         if url == "lite://newtab" {
-            let html = render_newtab_html(cfg, adblock.total_blocked());
+            let animate = cfg.consume_startup_animation();
+            let html = render_newtab_html(cfg, adblock.total_blocked(), animate);
             let h = HSTRING::from(html);
             let _ = webview.NavigateToString(&h);
         } else if url == "lite://settings" {
@@ -828,7 +829,7 @@ pub fn create_tab_webview(
                 navigate_or_internal(
                     &webview,
                     &initial_url,
-                    &config_ref.borrow(),
+                    &mut config_ref.borrow_mut(),
                     &adblock.borrow(),
                     &vault_ref.borrow(),
                 );
