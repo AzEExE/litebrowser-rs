@@ -296,6 +296,8 @@ struct BrowserApp {
     vertical_tab_scroll: i32,
     dragging_sidebar: bool,
     show_vertical_tabs_banner: bool,
+    last_mouse_pos: POINT,
+    near_tab_idx: Option<usize>,
 }
 
 impl BrowserApp {
@@ -573,6 +575,8 @@ impl BrowserApp {
             vertical_tab_scroll: 0,
             dragging_sidebar: false,
             show_vertical_tabs_banner: false,
+            last_mouse_pos: POINT { x: -1000, y: -1000 },
+            near_tab_idx: None,
         });
 
         let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
@@ -652,6 +656,27 @@ impl BrowserApp {
     fn is_on_sidebar_resize_edge(&self, x: i32, y: i32) -> bool {
         let sb_w = self.sidebar_width();
         sb_w > 0 && y >= self.tab_bar_height() && (x - sb_w).abs() <= self.scale(4)
+    }
+
+    fn is_mouse_near_rect(&self, r: RECT, margin: i32) -> bool {
+        let mx = self.last_mouse_pos.x;
+        let my = self.last_mouse_pos.y;
+        mx >= r.left - margin
+            && mx <= r.right + margin
+            && my >= r.top - margin
+            && my <= r.bottom + margin
+    }
+
+    fn find_near_tab(&self) -> Option<usize> {
+        let m = self.scale(14);
+        for br in &self.hit_rects {
+            if let HitTarget::Tab(idx) = br.target {
+                if self.is_mouse_near_rect(br.rect, m) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
     }
 
     fn content_rect(&self) -> RECT {
@@ -3194,6 +3219,11 @@ impl BrowserApp {
                 draw_rounded_pill(mem_dc, tr, bg, border_col, self.scale(8));
                 self.hit_rects.push(ButtonRect { target: HitTarget::Tab(i), rect: tr });
 
+                let show_close = self.hover_target == HitTarget::Tab(i)
+                    || self.hover_target == HitTarget::TabClose(i)
+                    || self.hover_target == HitTarget::TabAudio(i)
+                    || self.is_mouse_near_rect(tr, self.scale(14));
+
                 let close_sz = self.scale(18);
                 let close_r = RECT {
                     left: tr.right - close_sz - self.scale(6),
@@ -3201,16 +3231,27 @@ impl BrowserApp {
                     right: tr.right - self.scale(6),
                     bottom: tr.top + (tr.bottom - tr.top + close_sz) / 2,
                 };
-                self.hit_rects.push(ButtonRect { target: HitTarget::TabClose(i), rect: close_r });
+                if show_close {
+                    self.hit_rects.push(ButtonRect { target: HitTarget::TabClose(i), rect: close_r });
+                }
 
-                let mut text_right = close_r.left - self.scale(4);
+                let mut text_right = if show_close {
+                    close_r.left - self.scale(4)
+                } else {
+                    tr.right - self.scale(8)
+                };
 
                 // Per-tab audio / mute speaker button
                 if tab.is_playing_audio || tab.is_muted {
+                    let aud_right = if show_close {
+                        close_r.left - self.scale(2)
+                    } else {
+                        tr.right - self.scale(6)
+                    };
                     let aud_r = RECT {
-                        left: close_r.left - close_sz - self.scale(2),
+                        left: aud_right - close_sz,
                         top: close_r.top,
-                        right: close_r.left - self.scale(2),
+                        right: aud_right,
                         bottom: close_r.bottom,
                     };
                     let aud_glyph = if tab.is_muted {
@@ -3298,19 +3339,21 @@ impl BrowserApp {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
 
-                let close_col = if self.hover_target == HitTarget::TabClose(i) {
-                    COL_TEXT
-                } else {
-                    COL_TEXT_MUTED
-                };
-                draw_text(
-                    mem_dc,
-                    RI_CLOSE,
-                    close_r,
-                    self.font_icon_sm,
-                    close_col,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                if show_close {
+                    let close_col = if self.hover_target == HitTarget::TabClose(i) {
+                        COL_TEXT
+                    } else {
+                        COL_TEXT_MUTED
+                    };
+                    draw_text(
+                        mem_dc,
+                        RI_CLOSE,
+                        close_r,
+                        self.font_icon_sm,
+                        close_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
 
                 x += tab_w;
             }
@@ -3950,6 +3993,11 @@ impl BrowserApp {
                         draw_rounded_pill(sb_dc, tr_local, bg, border_col, self.scale(8));
                         self.hit_rects.push(ButtonRect { target: HitTarget::Tab(i), rect: tr_win });
 
+                        let show_close = self.hover_target == HitTarget::Tab(i)
+                            || self.hover_target == HitTarget::TabClose(i)
+                            || self.hover_target == HitTarget::TabAudio(i)
+                            || self.is_mouse_near_rect(tr_win, self.scale(14));
+
                         let close_sz = self.scale(18);
                         let close_local = RECT {
                             left: tr_local.right - close_sz - self.scale(6),
@@ -3957,22 +4005,33 @@ impl BrowserApp {
                             right: tr_local.right - self.scale(6),
                             bottom: tr_local.top + (row_h + close_sz) / 2,
                         };
-                        self.hit_rects.push(ButtonRect {
-                            target: HitTarget::TabClose(i),
-                            rect: RECT {
-                                left: close_local.left,
-                                top: close_local.top + sb_top,
-                                right: close_local.right,
-                                bottom: close_local.bottom + sb_top,
-                            },
-                        });
+                        if show_close {
+                            self.hit_rects.push(ButtonRect {
+                                target: HitTarget::TabClose(i),
+                                rect: RECT {
+                                    left: close_local.left,
+                                    top: close_local.top + sb_top,
+                                    right: close_local.right,
+                                    bottom: close_local.bottom + sb_top,
+                                },
+                            });
+                        }
 
-                        let mut text_right = close_local.left - self.scale(4);
+                        let mut text_right = if show_close {
+                            close_local.left - self.scale(4)
+                        } else {
+                            tr_local.right - self.scale(8)
+                        };
                         if tab.is_playing_audio || tab.is_muted {
+                            let aud_right = if show_close {
+                                close_local.left - self.scale(2)
+                            } else {
+                                tr_local.right - self.scale(6)
+                            };
                             let aud_local = RECT {
-                                left: close_local.left - close_sz - self.scale(2),
+                                left: aud_right - close_sz,
                                 top: close_local.top,
-                                right: close_local.left - self.scale(2),
+                                right: aud_right,
                                 bottom: close_local.bottom,
                             };
                             draw_text(
@@ -4036,14 +4095,16 @@ impl BrowserApp {
                             if is_active { COL_TEXT } else { COL_TEXT_MUTED },
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
-                        draw_text(
-                            sb_dc,
-                            RI_CLOSE,
-                            close_local,
-                            self.font_icon_sm,
-                            if self.hover_target == HitTarget::TabClose(i) { COL_TEXT } else { COL_TEXT_MUTED },
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
+                        if show_close {
+                            draw_text(
+                                sb_dc,
+                                RI_CLOSE,
+                                close_local,
+                                self.font_icon_sm,
+                                if self.hover_target == HitTarget::TabClose(i) { COL_TEXT } else { COL_TEXT_MUTED },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
                     }
                     sy += row_h + row_gap;
                 }
@@ -4529,6 +4590,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.last_mouse_pos = POINT { x, y };
             if app.dragging_sidebar {
                 let logical_w = ((x * 96) / app.dpi.max(96) as i32).clamp(196, 440);
                 {
@@ -4540,8 +4602,10 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             let (hit, _) = app.hit_test(x, y);
-            if hit != app.hover_target {
+            let near = app.find_near_tab();
+            if hit != app.hover_target || near != app.near_tab_idx {
                 app.hover_target = hit;
+                app.near_tab_idx = near;
                 app.repaint();
             }
             LRESULT(0)
