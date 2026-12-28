@@ -1,0 +1,4068 @@
+#![windows_subsystem = "windows"]
+
+mod adblock_engine;
+mod config;
+mod dark_menu;
+mod dark_mode;
+mod importer;
+mod memory;
+mod pages;
+mod tabs;
+mod vault;
+mod webview;
+
+use crate::adblock_engine::AdblockService;
+use crate::config::{extract_domain, AppConfig, SessionTab};
+use crate::dark_menu::{show_dark_menu, DarkMenuEntry};
+use crate::importer::{
+    detect_installed_browsers, import_browser_bookmarks, import_browser_history,
+    import_html_bookmarks, import_passwords_csv, parse_netscape_cookies, pick_open_file,
+};
+use crate::memory::{disable_eco_qos, sample_memory_stats, MemoryStats};
+use crate::tabs::{ClosedTab, Tab, TabState};
+use crate::vault::PasswordVault;
+use crate::webview::{
+    apply_dark_mode_live, create_tab_webview, import_netscape_cookies, init_webview_environment,
+    navigate_or_internal, resume_webview, show_webview, soft_sleep_webview,
+    sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute, try_enter_pip_on_leave,
+    try_exit_pip_on_focus, EventQueue, WebViewEvent,
+    SHORTCUT_BACK, SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_FIND,
+    SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_NEW_PRIVATE_TAB, SHORTCUT_NEW_TAB,
+    SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
+    SHORTCUT_REOPEN_TAB, SHORTCUT_TOGGLE_BOOKMARKS, SHORTCUT_ZOOM_IN, SHORTCUT_ZOOM_OUT,
+    SHORTCUT_ZOOM_RESET, WM_APP_ADBLOCK_UPDATED, WM_APP_ENV_READY, WM_APP_NEW_TAB_URL,
+    WM_APP_SHORTCUT, WM_APP_TAB_UPDATED,
+};
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment, ICoreWebView2_9};
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
+use windows::Win32::Graphics::Gdi::{
+    AddFontMemResourceEx, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RemoveFontMemResourceEx,
+    RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM,
+    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_RETURN,
+    VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsZoomed, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT, EN_CHANGE, EN_KILLFOCUS,
+    ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+};
+
+// Embedded Remix Icon 4.6.0 TrueType font
+const REMIXICON_TTF: &[u8] = include_bytes!("../assets/remixicon.ttf");
+
+// Official Remix Icon 4.6.0 codepoints
+const RI_ADD: &str = "\u{EA13}";
+const RI_ARROW_DOWN: &str = "\u{EA4E}";
+const RI_ARROW_LEFT: &str = "\u{EA60}";
+const RI_ARROW_RIGHT: &str = "\u{EA6C}";
+const RI_ARROW_UP: &str = "\u{EA78}";
+const RI_BOOK_OPEN: &str = "\u{EADB}";
+const RI_LOCK: &str = "\u{EECE}";
+const RI_LOCK_UNLOCK: &str = "\u{EED2}";
+const RI_MAXIMIZE: &str = "\u{EB7F}";
+const RI_CLOSE: &str = "\u{EB99}";
+const RI_RESTORE: &str = "\u{ECD5}";
+const RI_MENU: &str = "\u{EF3E}";
+const RI_MOON: &str = "\u{EF72}";
+const RI_REFRESH: &str = "\u{F064}";
+const RI_SHIELD_CHECK: &str = "\u{F0FF}";
+const RI_SHIELD_OFF: &str = "\u{F108}";
+const RI_PRIVATE: &str = "\u{F17F}";
+const RI_STAR_FILL: &str = "\u{F186}";
+const RI_STAR_LINE: &str = "\u{F18B}";
+const RI_MINIMIZE: &str = "\u{F1AF}";
+const RI_SUN: &str = "\u{F1BF}";
+const RI_VOLUME_MUTE: &str = "\u{F29E}";
+const RI_VOLUME_UP: &str = "\u{F2A2}";
+
+const TIMER_TAB_SLEEP: usize = 2;
+
+const WM_APP_OMNIBOX_ENTER: u32 = WM_APP + 20;
+const WM_APP_FIND_ENTER: u32 = WM_APP + 21;
+const WM_APP_FIND_ESC: u32 = WM_APP + 22;
+const WM_APP_OMNIBOX_NAV_LIST: u32 = WM_APP + 23;
+const WM_APP_OMNIBOX_ESC: u32 = WM_APP + 24;
+const WM_APP_PALETTE_ENTER: u32 = WM_APP + 25;
+const WM_APP_PALETTE_ESC: u32 = WM_APP + 26;
+const WM_APP_PALETTE_NAV_LIST: u32 = WM_APP + 27;
+const WM_APP_RAM_UPDATED: u32 = WM_APP + 28;
+
+const ID_OMNIBOX: u16 = 101;
+const ID_FIND_EDIT: u16 = 102;
+const ID_SUGGEST_LIST: u16 = 103;
+const ID_PALETTE_EDIT: u16 = 104;
+const ID_PALETTE_LIST: u16 = 105;
+
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
+
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETCOUNT: u32 = 0x018B;
+
+// Menu command IDs
+const CMD_NEW_TAB: u32 = 1001;
+const CMD_REOPEN_TAB: u32 = 1002;
+const CMD_FIND: u32 = 1003;
+const CMD_TOGGLE_BOOKMARKS: u32 = 1004;
+const CMD_DOWNLOADS: u32 = 1005;
+const CMD_SLEEP_BG: u32 = 1006;
+const CMD_DISCARD_BG: u32 = 1007;
+const CMD_UPDATE_ADBLOCK: u32 = 1008;
+const CMD_TOGGLE_ADBLOCK: u32 = 1009;
+const CMD_TOGGLE_ADBLOCK_SITE: u32 = 1025;
+const CMD_TOGGLE_AUTO_PIP: u32 = 1026;
+const CMD_ZOOM_IN: u32 = 1010;
+const CMD_ZOOM_OUT: u32 = 1011;
+const CMD_ZOOM_RESET: u32 = 1012;
+const CMD_SETTINGS: u32 = 1013;
+const CMD_LOW_RAM_MODE: u32 = 1014;
+const CMD_COMMAND_PALETTE: u32 = 1015;
+const CMD_READER_MODE: u32 = 1016;
+const CMD_NEW_PRIVATE_TAB: u32 = 1017;
+
+const CMD_TAB_SLEEP: u32 = 1101;
+const CMD_TAB_DISCARD: u32 = 1102;
+const CMD_TAB_DUPLICATE: u32 = 1103;
+const CMD_TAB_CLOSE: u32 = 1104;
+const CMD_TAB_CLOSE_OTHERS: u32 = 1105;
+const CMD_TAB_MUTE: u32 = 1106;
+
+const CMD_SEARCH_ENGINE_BASE: u32 = 2000;
+const CMD_BOOKMARK_BASE: u32 = 3000;
+const CMD_HISTORY_BASE: u32 = 4000;
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+const COL_TITLE_BG: COLORREF = rgb(16, 16, 22);
+const COL_TAB_ACTIVE: COLORREF = rgb(34, 35, 45);
+const COL_TAB_INACTIVE: COLORREF = rgb(23, 24, 31);
+const COL_TAB_HOVER: COLORREF = rgb(44, 46, 58);
+const COL_NAV_BG: COLORREF = rgb(28, 29, 38);
+const COL_INPUT_BG: COLORREF = rgb(18, 19, 25);
+const COL_BORDER: COLORREF = rgb(52, 54, 68);
+const COL_TEXT: COLORREF = rgb(236, 237, 244);
+const COL_TEXT_MUTED: COLORREF = rgb(148, 150, 168);
+const COL_ACCENT_DARK: COLORREF = rgb(104, 78, 224);
+const COL_ACCENT_ADBLOCK: COLORREF = rgb(30, 140, 94);
+const COL_ACCENT_OFF: COLORREF = rgb(54, 56, 70);
+const COL_CLOSE_HOVER: COLORREF = rgb(216, 36, 48);
+const COL_PILL_BG: COLORREF = rgb(38, 40, 52);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitTarget {
+    None,
+    Tab(usize),
+    TabClose(usize),
+    TabAudio(usize),
+    NewTab,
+    WinMin,
+    WinMax,
+    WinClose,
+    Back,
+    Forward,
+    Reload,
+    SearchEngine,
+    ReaderMode,
+    DarkMode,
+    Adblock,
+    BookmarkStar,
+    Menu,
+    BookmarkItem(usize),
+    FindPrev,
+    FindNext,
+    FindClose,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonRect {
+    target: HitTarget,
+    rect: RECT,
+}
+
+#[derive(Clone)]
+enum SuggestionAction {
+    Navigate(String),
+    SwitchTab(usize),
+    Command(u32),
+}
+
+struct SuggestionItem {
+    label: String,
+    action: SuggestionAction,
+}
+
+struct BrowserApp {
+    hwnd: HWND,
+    omnibox: HWND,
+    find_edit: HWND,
+    suggest_popup: HWND,
+    suggest_list: HWND,
+    palette_popup: HWND,
+    palette_edit: HWND,
+    palette_list: HWND,
+
+    dpi: u32,
+    font_ui: HFONT,
+    font_small: HFONT,
+    font_bold: HFONT,
+    font_tiny: HFONT,
+    font_icon: HFONT,
+    font_icon_sm: HFONT,
+    font_mem_handle: HANDLE,
+    brush_input_bg: HBRUSH,
+    brush_popup_bg: HBRUSH,
+
+    config: Rc<RefCell<AppConfig>>,
+    vault: Rc<RefCell<PasswordVault>>,
+    adblock: Rc<RefCell<AdblockService>>,
+    env: Rc<RefCell<Option<ICoreWebView2Environment>>>,
+    events: EventQueue,
+
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    next_tab_id: u64,
+    closed_tabs: Vec<ClosedTab>,
+
+    suppress_omnibox_change: bool,
+    suggest_items: Vec<SuggestionItem>,
+    palette_items: Vec<SuggestionItem>,
+
+    find_visible: bool,
+    ram_stats: MemoryStats,
+    ram_shared: Arc<Mutex<MemoryStats>>,
+    ram_stop: Arc<AtomicBool>,
+    status_toast: Option<(String, Instant)>,
+
+    hover_target: HitTarget,
+    hit_rects: Vec<ButtonRect>,
+}
+
+impl BrowserApp {
+    fn new(hwnd: HWND) -> Box<Self> {
+        let mut config = AppConfig::load();
+        let mut vault = PasswordVault::load();
+        // Migrate any legacy plaintext passwords into DPAPI vault.bin immediately
+        if !config.saved_passwords.is_empty() {
+            let legacy = std::mem::take(&mut config.saved_passwords);
+            vault.merge(legacy);
+            config.save();
+        }
+
+        let adblock = AdblockService::new(
+            config.adblock_enabled,
+            config.malware_protection,
+            config.adblock_total_blocked,
+        );
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+
+        let font_mem_handle = unsafe {
+            let mut installed: u32 = 0;
+            AddFontMemResourceEx(
+                REMIXICON_TTF.as_ptr() as *const _,
+                REMIXICON_TTF.len() as u32,
+                None,
+                &mut installed,
+            )
+        };
+
+        let font_ui =
+            unsafe { create_font(dpi, 14, FW_NORMAL.0 as i32, w!("Segoe UI Variable Text")) };
+        let font_small =
+            unsafe { create_font(dpi, 12, FW_MEDIUM.0 as i32, w!("Segoe UI Variable Text")) };
+        let font_bold =
+            unsafe { create_font(dpi, 12, FW_SEMIBOLD.0 as i32, w!("Segoe UI Variable Text")) };
+        let font_tiny =
+            unsafe { create_font(dpi, 9, FW_SEMIBOLD.0 as i32, w!("Segoe UI Variable Text")) };
+        let font_icon = unsafe { create_font(dpi, 15, FW_NORMAL.0 as i32, w!("remixicon")) };
+        let font_icon_sm = unsafe { create_font(dpi, 12, FW_NORMAL.0 as i32, w!("remixicon")) };
+        let brush_input_bg = unsafe { CreateSolidBrush(COL_INPUT_BG) };
+        let brush_popup_bg = unsafe { CreateSolidBrush(COL_TAB_ACTIVE) };
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+
+        let omnibox = unsafe {
+            let h = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                100,
+                18,
+                hwnd,
+                HMENU(ID_OMNIBOX as _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(h, WM_SETFONT, WPARAM(font_ui.0 as usize), LPARAM(1));
+            let _ = SetWindowSubclass(h, Some(omnibox_subclass_proc), 1, hwnd.0 as usize);
+            h
+        };
+
+        let find_edit = unsafe {
+            let h = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                100,
+                18,
+                hwnd,
+                HMENU(ID_FIND_EDIT as _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(h, WM_SETFONT, WPARAM(font_ui.0 as usize), LPARAM(1));
+            let _ = SetWindowSubclass(h, Some(find_subclass_proc), 2, hwnd.0 as usize);
+            h
+        };
+
+        // Zero-RAM native floating autocomplete popup (floats cleanly above WebView2!)
+        let suggest_popup = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("LiteBrowserPopupClass"),
+                w!(""),
+                WS_POPUP | WS_BORDER,
+                0,
+                0,
+                300,
+                160,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        let suggest_list = unsafe {
+            let lb = CreateWindowExW(
+                Default::default(),
+                w!("LISTBOX"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
+                0,
+                0,
+                300,
+                160,
+                suggest_popup,
+                HMENU(ID_SUGGEST_LIST as _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(lb, WM_SETFONT, WPARAM(font_ui.0 as usize), LPARAM(1));
+            lb
+        };
+
+        // Zero-RAM native floating Command Palette (Ctrl+K / Ctrl+Shift+P)
+        let palette_popup = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("LiteBrowserPopupClass"),
+                w!(""),
+                WS_POPUP | WS_BORDER,
+                0,
+                0,
+                520,
+                300,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        let palette_edit = unsafe {
+            let ed = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                10,
+                10,
+                500,
+                24,
+                palette_popup,
+                HMENU(ID_PALETTE_EDIT as _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(ed, WM_SETFONT, WPARAM(font_ui.0 as usize), LPARAM(1));
+            let _ = SetWindowSubclass(ed, Some(palette_subclass_proc), 3, hwnd.0 as usize);
+            ed
+        };
+        let palette_list = unsafe {
+            let lb = CreateWindowExW(
+                Default::default(),
+                w!("LISTBOX"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
+                6,
+                40,
+                508,
+                254,
+                palette_popup,
+                HMENU(ID_PALETTE_LIST as _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(lb, WM_SETFONT, WPARAM(font_ui.0 as usize), LPARAM(1));
+            lb
+        };
+
+        let env = Rc::new(RefCell::new(None));
+        let _ = init_webview_environment(hwnd, Rc::clone(&env));
+        let ram_stats = sample_memory_stats();
+        let ram_shared = Arc::new(Mutex::new(ram_stats));
+        let ram_stop = Arc::new(AtomicBool::new(false));
+
+        // Background RAM monitor thread — zero UI-thread stalls during scrolling & benchmarks
+        {
+            let shared = Arc::clone(&ram_shared);
+            let stop = Arc::clone(&ram_stop);
+            let hwnd_raw = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let mut last_total = ram_stats.total_mb().round() as i64;
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2500));
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let stats = sample_memory_stats();
+                    let cur_total = stats.total_mb().round() as i64;
+                    if let Ok(mut g) = shared.lock() {
+                        *g = stats;
+                    }
+                    if cur_total != last_total {
+                        last_total = cur_total;
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as _),
+                                WM_APP_RAM_UPDATED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut app = Box::new(Self {
+            hwnd,
+            omnibox,
+            find_edit,
+            suggest_popup,
+            suggest_list,
+            palette_popup,
+            palette_edit,
+            palette_list,
+            dpi,
+            font_ui,
+            font_small,
+            font_bold,
+            font_tiny,
+            font_icon,
+            font_icon_sm,
+            font_mem_handle,
+            brush_input_bg,
+            brush_popup_bg,
+            config: Rc::new(RefCell::new(config)),
+            vault: Rc::new(RefCell::new(vault)),
+            adblock,
+            env,
+            events: Rc::new(RefCell::new(Vec::new())),
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
+            closed_tabs: Vec::new(),
+            suppress_omnibox_change: false,
+            suggest_items: Vec::new(),
+            palette_items: Vec::new(),
+            find_visible: false,
+            ram_stats,
+            ram_shared,
+            ram_stop,
+            status_toast: None,
+            hover_target: HitTarget::None,
+            hit_rects: Vec::new(),
+        });
+
+        let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
+        unsafe {
+            SetWindowLongPtrW(suggest_popup, GWLP_USERDATA, raw_ptr);
+            SetWindowLongPtrW(palette_popup, GWLP_USERDATA, raw_ptr);
+        }
+
+        if !AdblockService::has_downloaded_lists() {
+            app.update_adblock_lists();
+        }
+
+        app
+    }
+
+    fn scale(&self, px: i32) -> i32 {
+        (px * self.dpi as i32) / 96
+    }
+
+    fn tab_bar_height(&self) -> i32 {
+        self.scale(40)
+    }
+
+    fn nav_bar_height(&self) -> i32 {
+        self.scale(40)
+    }
+
+    fn nav_control_height(&self) -> i32 {
+        self.scale(28)
+    }
+
+    fn bookmarks_bar_height(&self) -> i32 {
+        if self.config.borrow().show_bookmarks_bar {
+            self.scale(28)
+        } else {
+            0
+        }
+    }
+
+    fn find_bar_height(&self) -> i32 {
+        if self.find_visible {
+            self.scale(34)
+        } else {
+            0
+        }
+    }
+
+    fn chrome_height(&self) -> i32 {
+        self.tab_bar_height()
+            + self.nav_bar_height()
+            + self.bookmarks_bar_height()
+            + self.find_bar_height()
+    }
+
+    fn content_rect(&self) -> RECT {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        rc.top = self.chrome_height();
+        if rc.bottom < rc.top {
+            rc.bottom = rc.top;
+        }
+        rc
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+        self.repaint();
+    }
+
+    fn repaint(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn hide_popups(&self) {
+        unsafe {
+            let _ = ShowWindow(self.suggest_popup, SW_HIDE);
+            let _ = ShowWindow(self.palette_popup, SW_HIDE);
+        }
+    }
+
+    fn open_command_palette(&mut self) {
+        self.hide_popups();
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let pw = self.scale(520);
+        let ph = self.scale(320);
+        let px = wr.left + ((wr.right - wr.left) - pw) / 2;
+        let py = wr.top + self.scale(92);
+
+        unsafe {
+            let _ = MoveWindow(self.palette_popup, px, py, pw, ph, true);
+            let _ = MoveWindow(
+                self.palette_edit,
+                self.scale(10),
+                self.scale(10),
+                pw - self.scale(20),
+                self.scale(24),
+                true,
+            );
+            let _ = MoveWindow(
+                self.palette_list,
+                self.scale(6),
+                self.scale(42),
+                pw - self.scale(12),
+                ph - self.scale(48),
+                true,
+            );
+            let _ = SetWindowTextW(self.palette_edit, w!(""));
+            let _ = ShowWindow(self.palette_popup, SW_SHOW);
+            let _ = SetFocus(self.palette_edit);
+        }
+        self.refresh_palette_results("");
+    }
+
+    fn refresh_palette_results(&mut self, query: &str) {
+        let q = query.trim().to_lowercase();
+        let mut items = Vec::new();
+
+        // 1. Open tabs (including sleeping/discarded)
+        for (i, t) in self.tabs.iter().enumerate() {
+            let hay = format!("{} {}", t.title, t.url).to_lowercase();
+            if q.is_empty() || hay.contains(&q) {
+                items.push(SuggestionItem {
+                    label: format!("[Tab] {} — {}", t.display_title(), truncate_str(&t.url, 48)),
+                    action: SuggestionAction::SwitchTab(i),
+                });
+            }
+        }
+
+        // 2. Quick Actions
+        let actions = [
+            ("Action: New Private Tab (Zero Disk Trace)", CMD_NEW_PRIVATE_TAB),
+            ("Action: Discard All Background Tabs (~0 MB)", CMD_DISCARD_BG),
+            ("Action: Soft-Sleep Background Tabs", CMD_SLEEP_BG),
+            ("Action: Toggle Low-RAM Mode", CMD_LOW_RAM_MODE),
+            ("Action: Toggle Reader Mode", CMD_READER_MODE),
+            ("Action: Open Settings / Import / Cookies", CMD_SETTINGS),
+            ("Action: Update Adblock Filter Lists", CMD_UPDATE_ADBLOCK),
+            ("Action: Open Downloads", CMD_DOWNLOADS),
+        ];
+        for (lbl, cmd) in actions {
+            if q.is_empty() || lbl.to_lowercase().contains(&q) {
+                items.push(SuggestionItem {
+                    label: lbl.to_string(),
+                    action: SuggestionAction::Command(cmd),
+                });
+            }
+        }
+
+        // 3. Bookmarks & History
+        {
+            let cfg = self.config.borrow();
+            for b in &cfg.bookmarks {
+                if !q.is_empty()
+                    && (b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q))
+                {
+                    items.push(SuggestionItem {
+                        label: format!("[Bookmark] {} — {}", b.title, truncate_str(&b.url, 44)),
+                        action: SuggestionAction::Navigate(b.url.clone()),
+                    });
+                }
+            }
+            for h in cfg.history.iter().take(40) {
+                if !q.is_empty()
+                    && (h.title.to_lowercase().contains(&q) || h.url.to_lowercase().contains(&q))
+                {
+                    items.push(SuggestionItem {
+                        label: format!("[History] {} — {}", h.title, truncate_str(&h.url, 44)),
+                        action: SuggestionAction::Navigate(h.url.clone()),
+                    });
+                }
+            }
+        }
+
+        items.truncate(14);
+        self.palette_items = items;
+        unsafe {
+            SendMessageW(self.palette_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for item in &self.palette_items {
+                let h = HSTRING::from(item.label.as_str());
+                SendMessageW(
+                    self.palette_list,
+                    LB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(h.as_ptr() as isize),
+                );
+            }
+            if !self.palette_items.is_empty() {
+                SendMessageW(self.palette_list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn execute_palette_selection(&mut self) {
+        let sel = unsafe { SendMessageW(self.palette_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+        let action = if sel >= 0 {
+            self.palette_items.get(sel as usize).map(|s| s.action.clone())
+        } else {
+            None
+        };
+        self.hide_popups();
+        if let Some(act) = action {
+            self.run_suggestion_action(act);
+        }
+    }
+
+    fn update_omnibox_suggestions(&mut self) {
+        if self.suppress_omnibox_change {
+            return;
+        }
+        // Only show autocomplete while the user is actively typing in the omnibox
+        if unsafe { GetFocus() } != self.omnibox {
+            unsafe {
+                let _ = ShowWindow(self.suggest_popup, SW_HIDE);
+            }
+            return;
+        }
+        let raw = get_window_text(self.omnibox);
+        let q = raw.trim().to_lowercase();
+        if q.len() < 1 {
+            unsafe {
+                let _ = ShowWindow(self.suggest_popup, SW_HIDE);
+            }
+            return;
+        }
+
+        let mut items = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            // Never suggest switching to the tab the user is already on
+            if i == self.active_tab {
+                continue;
+            }
+            if t.title.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q) {
+                items.push(SuggestionItem {
+                    label: format!("[Switch Tab] {} — {}", t.title, truncate_str(&t.url, 52)),
+                    action: SuggestionAction::SwitchTab(i),
+                });
+            }
+        }
+        {
+            let cfg = self.config.borrow();
+            for b in &cfg.bookmarks {
+                if b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) {
+                    items.push(SuggestionItem {
+                        label: format!("★ {} — {}", b.title, truncate_str(&b.url, 52)),
+                        action: SuggestionAction::Navigate(b.url.clone()),
+                    });
+                }
+            }
+            for h in cfg.history.iter().take(60) {
+                if h.title.to_lowercase().contains(&q) || h.url.to_lowercase().contains(&q) {
+                    if !items.iter().any(|x| x.label.contains(&h.url)) {
+                        items.push(SuggestionItem {
+                            label: format!("{} — {}", h.title, truncate_str(&h.url, 52)),
+                            action: SuggestionAction::Navigate(h.url.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        items.truncate(7);
+        self.suggest_items = items;
+
+        if self.suggest_items.is_empty() {
+            unsafe {
+                let _ = ShowWindow(self.suggest_popup, SW_HIDE);
+            }
+            return;
+        }
+
+        let mut or = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.omnibox, &mut or);
+        }
+        let row_h = self.scale(24);
+        let ph = (self.suggest_items.len() as i32 * row_h + self.scale(6)).min(self.scale(190));
+        let pw = (or.right - or.left) + self.scale(36);
+        unsafe {
+            SendMessageW(self.suggest_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for item in &self.suggest_items {
+                let h = HSTRING::from(item.label.as_str());
+                SendMessageW(
+                    self.suggest_list,
+                    LB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(h.as_ptr() as isize),
+                );
+            }
+            let _ = MoveWindow(
+                self.suggest_popup,
+                or.left - self.scale(28),
+                or.bottom + self.scale(6),
+                pw,
+                ph,
+                true,
+            );
+            let _ = MoveWindow(self.suggest_list, 0, 0, pw, ph, true);
+            let _ = ShowWindow(self.suggest_popup, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn execute_suggest_selection(&mut self) -> bool {
+        let sel = unsafe { SendMessageW(self.suggest_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+        if sel < 0 {
+            return false;
+        }
+        let action = self.suggest_items.get(sel as usize).map(|s| s.action.clone());
+        self.hide_popups();
+        if let Some(act) = action {
+            self.run_suggestion_action(act);
+            return true;
+        }
+        false
+    }
+
+    fn run_suggestion_action(&mut self, action: SuggestionAction) {
+        match action {
+            SuggestionAction::Navigate(u) => self.navigate_active(&u),
+            SuggestionAction::SwitchTab(idx) => self.switch_to_tab(idx),
+            SuggestionAction::Command(cmd) => self.run_menu_command(cmd),
+        }
+    }
+
+    fn open_settings_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://settings") {
+            self.switch_to_tab(idx);
+            self.refresh_internal_tab(idx);
+            return;
+        }
+        self.open_new_tab(Some("lite://settings".to_string()), false);
+    }
+
+    fn refresh_internal_tab(&self, idx: usize) {
+        if let Some(tab) = self.tabs.get(idx) {
+            if tab.url.starts_with("lite://") {
+                if let Some(wv) = &tab.webview {
+                    navigate_or_internal(
+                        wv,
+                        &tab.url,
+                        &self.config.borrow(),
+                        &self.adblock.borrow(),
+                        &self.vault.borrow(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn restore_lazy_session_or_home(&mut self) {
+        // Check if Windows launched us with a URL/file argument (default browser click!)
+        let cli_url: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+
+        let (should_restore, saved_tabs, saved_active) = {
+            let cfg = self.config.borrow();
+            (
+                cfg.restore_session,
+                cfg.session_tabs.clone(),
+                cfg.session_active_tab,
+            )
+        };
+
+        if should_restore && !saved_tabs.is_empty() {
+            for st in saved_tabs {
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let mut tab = Tab::new(id, st.url);
+                tab.title = st.title;
+                tab.state = TabState::HardDiscarded;
+                self.tabs.push(tab);
+            }
+            if let Some(u) = cli_url {
+                let resolved = self.config.borrow().resolve_omnibox_input(&u);
+                self.open_new_tab(Some(resolved), false);
+            } else {
+                let target = saved_active.min(self.tabs.len() - 1);
+                self.active_tab = target;
+                self.switch_to_tab(target);
+            }
+        } else if let Some(u) = cli_url {
+            let resolved = self.config.borrow().resolve_omnibox_input(&u);
+            self.open_new_tab(Some(resolved), false);
+        } else {
+            self.open_new_tab(None, false);
+        }
+    }
+
+    fn open_new_tab(&mut self, url: Option<String>, focus_omnibox: bool) {
+        self.open_new_tab_with_mode(url, focus_omnibox, false);
+    }
+
+    fn open_new_private_tab(&mut self) {
+        self.open_new_tab_with_mode(None, true, true);
+    }
+
+    fn open_new_tab_with_mode(
+        &mut self,
+        url: Option<String>,
+        focus_omnibox: bool,
+        is_private: bool,
+    ) {
+        let target_url = url.unwrap_or_else(|| self.config.borrow().home_url.clone());
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        for tab in &mut self.tabs {
+            if let Some(ctrl) = &tab.controller {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
+        }
+        if let Some(cur) = self.tabs.get_mut(self.active_tab) {
+            cur.last_active = Instant::now();
+        }
+
+        let mut tab = Tab::new(id, target_url.clone());
+        tab.is_private = is_private;
+        if target_url == "lite://settings" {
+            tab.title = "Settings".to_string();
+        } else if target_url == "lite://newtab" {
+            tab.title = if is_private {
+                "Private Tab".to_string()
+            } else {
+                "New Tab".to_string()
+            };
+        }
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.sync_omnibox_from_active_tab();
+
+        if let Some(env) = self.env.borrow().clone() {
+            create_tab_webview(
+                self.hwnd,
+                env,
+                id,
+                target_url,
+                self.content_rect(),
+                true,
+                is_private,
+                Rc::clone(&self.adblock),
+                Rc::clone(&self.config),
+                Rc::clone(&self.vault),
+                Rc::clone(&self.events),
+            );
+        }
+
+        if focus_omnibox {
+            self.focus_omnibox();
+        }
+        self.update_layout();
+        self.repaint();
+    }
+
+    fn switch_to_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.hide_popups();
+        let prev_idx = self.active_tab;
+        let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
+        if prev_idx != index {
+            if let Some(prev) = self.tabs.get_mut(prev_idx) {
+                prev.last_active = Instant::now();
+                if auto_pip && prev.state == TabState::Active && !prev.url.starts_with("lite://") {
+                    if let Some(wv) = &prev.webview {
+                        try_enter_pip_on_leave(wv);
+                    }
+                }
+            }
+        } else if let Some(prev) = self.tabs.get_mut(prev_idx) {
+            prev.last_active = Instant::now();
+        }
+
+        self.active_tab = index;
+        let bounds = self.content_rect();
+
+        let need_recreate = {
+            let tab = &mut self.tabs[index];
+            tab.last_active = Instant::now();
+            match tab.state {
+                TabState::Active => {
+                    if let Some(ctrl) = &tab.controller {
+                        show_webview(ctrl, bounds, true);
+                    }
+                    if auto_pip && prev_idx != index {
+                        if let Some(wv) = &tab.webview {
+                            try_exit_pip_on_focus(wv);
+                        }
+                    }
+                    None
+                }
+                TabState::SoftSlept => {
+                    if let (Some(wv), Some(ctrl)) = (&tab.webview, &tab.controller) {
+                        resume_webview(wv, ctrl, bounds);
+                    }
+                    tab.state = TabState::Active;
+                    None
+                }
+                TabState::HardDiscarded => {
+                    tab.state = TabState::Active;
+                    Some((tab.id, tab.url.clone(), tab.is_private))
+                }
+            }
+        };
+
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i != index {
+                if let Some(ctrl) = &tab.controller {
+                    unsafe {
+                        let _ = ctrl.SetIsVisible(false);
+                    }
+                }
+            }
+        }
+
+        if let Some((tab_id, url, is_private)) = need_recreate {
+            if let Some(env) = self.env.borrow().clone() {
+                create_tab_webview(
+                    self.hwnd,
+                    env,
+                    tab_id,
+                    url,
+                    bounds,
+                    true,
+                    is_private,
+                    Rc::clone(&self.adblock),
+                    Rc::clone(&self.config),
+                    Rc::clone(&self.vault),
+                    Rc::clone(&self.events),
+                );
+            }
+        }
+
+        self.sync_omnibox_from_active_tab();
+        // Sync native prefers-color-scheme + smart dark mode to the newly focused tab's domain
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if !tab.url.starts_with("lite://") {
+                if let Some(wv) = &tab.webview {
+                    let domain = extract_domain(&tab.url);
+                    let dark_on = self
+                        .config
+                        .borrow()
+                        .is_dark_mode_enabled_for_domain(&domain);
+                    apply_dark_mode_live(wv, dark_on);
+                }
+            }
+        }
+        self.update_window_title();
+        self.repaint();
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let mut tab = self.tabs.remove(index);
+        if let Some(ctrl) = tab.controller.take() {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+        }
+        tab.webview = None;
+        if !tab.is_private && !tab.url.is_empty() && !tab.url.starts_with("lite://") {
+            self.closed_tabs.push(ClosedTab { url: tab.url });
+            if self.closed_tabs.len() > 25 {
+                self.closed_tabs.remove(0);
+            }
+        }
+
+        // Closing the last tab closes the browser!
+        if self.tabs.is_empty() {
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+        }
+        let next_idx = self.active_tab;
+        self.switch_to_tab(next_idx);
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        if let Some(closed) = self.closed_tabs.pop() {
+            self.open_new_tab(Some(closed.url), false);
+        }
+    }
+
+    fn soft_sleep_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        if tab.state == TabState::Active {
+            if let (Some(wv), Some(ctrl)) = (&tab.webview, &tab.controller) {
+                soft_sleep_webview(wv, ctrl);
+                tab.state = TabState::SoftSlept;
+            }
+        }
+        self.repaint();
+    }
+
+    fn hard_discard_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        if tab.state != TabState::HardDiscarded {
+            if let Some(ctrl) = tab.controller.take() {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
+            tab.webview = None;
+            tab.state = TabState::HardDiscarded;
+        }
+        self.repaint();
+    }
+
+    fn sleep_all_background_tabs(&mut self, hard: bool) {
+        let mut count = 0usize;
+        for i in 0..self.tabs.len() {
+            if i == self.active_tab || self.tabs[i].is_playing_audio {
+                continue;
+            }
+            if hard {
+                if self.tabs[i].state != TabState::HardDiscarded {
+                    self.hard_discard_tab(i);
+                    count += 1;
+                }
+            } else if self.tabs[i].state == TabState::Active {
+                self.soft_sleep_tab(i);
+                count += 1;
+            }
+        }
+        if hard {
+            self.set_toast(format!("Discarded {} tab(s)", count));
+        } else {
+            self.set_toast(format!("Slept {} tab(s)", count));
+        }
+    }
+
+    fn check_auto_sleep(&mut self) {
+        let (soft_secs, hard_secs) = {
+            let cfg = self.config.borrow();
+            if cfg.low_ram_mode {
+                (60u64, 300u64)
+            } else {
+                (cfg.soft_sleep_secs, cfg.hard_discard_secs)
+            }
+        };
+        let now = Instant::now();
+        for i in 0..self.tabs.len() {
+            if i == self.active_tab || self.tabs[i].is_playing_audio {
+                continue;
+            }
+            let idle = now.duration_since(self.tabs[i].last_active).as_secs();
+            if idle >= hard_secs && self.tabs[i].state != TabState::HardDiscarded {
+                self.hard_discard_tab(i);
+            } else if idle >= soft_secs && self.tabs[i].state == TabState::Active {
+                self.soft_sleep_tab(i);
+            }
+        }
+    }
+
+    fn enforce_ram_ceiling(&mut self) {
+        let (low_ram, ceiling) = {
+            let cfg = self.config.borrow();
+            (cfg.low_ram_mode, cfg.ram_ceiling_mb as f64)
+        };
+        if !low_ram || self.ram_stats.total_mb() <= ceiling {
+            return;
+        }
+        // Find oldest active background tab -> soft sleep; if none active, hard discard oldest soft-slept
+        let oldest_active = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                *i != self.active_tab && t.state == TabState::Active && !t.is_playing_audio
+            })
+            .min_by_key(|(_, t)| t.last_active)
+            .map(|(i, _)| i);
+        if let Some(idx) = oldest_active {
+            self.soft_sleep_tab(idx);
+            return;
+        }
+        let oldest_slept = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i != self.active_tab && t.state == TabState::SoftSlept)
+            .min_by_key(|(_, t)| t.last_active)
+            .map(|(i, _)| i);
+        if let Some(idx) = oldest_slept {
+            self.hard_discard_tab(idx);
+        }
+    }
+
+    fn navigate_active(&mut self, raw_input: &str) {
+        self.hide_popups();
+        let url = self.config.borrow().resolve_omnibox_input(raw_input);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.url = url.clone();
+            if url == "lite://settings" {
+                tab.title = "Settings".to_string();
+            } else if url == "lite://newtab" {
+                tab.title = "New Tab".to_string();
+            }
+            if let Some(wv) = &tab.webview {
+                navigate_or_internal(
+                    wv,
+                    &url,
+                    &self.config.borrow(),
+                    &self.adblock.borrow(),
+                    &self.vault.borrow(),
+                );
+            }
+        }
+        self.sync_omnibox_from_active_tab();
+        self.focus_active_webview();
+        self.repaint();
+    }
+
+    fn focus_omnibox(&self) {
+        unsafe {
+            let _ = SetFocus(self.omnibox);
+            SendMessageW(self.omnibox, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
+        }
+    }
+
+    fn focus_active_webview(&self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(ctrl) = &tab.controller {
+                unsafe {
+                    let _ = ctrl.MoveFocus(
+                        webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+                    );
+                }
+            }
+        }
+    }
+
+    fn sync_omnibox_from_active_tab(&mut self) {
+        let text = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| {
+                if t.url == "lite://newtab" {
+                    ""
+                } else {
+                    t.url.as_str()
+                }
+            })
+            .unwrap_or("");
+        let h = HSTRING::from(text);
+        self.suppress_omnibox_change = true;
+        unsafe {
+            let _ = SetWindowTextW(self.omnibox, &h);
+        }
+        self.suppress_omnibox_change = false;
+    }
+
+    fn toggle_dark_mode_current_site(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.url.starts_with("lite://") {
+            return;
+        }
+        let domain = extract_domain(&tab.url);
+        let enabled = self.config.borrow_mut().toggle_dark_mode_for_domain(&domain);
+        if let Some(wv) = &tab.webview {
+            apply_dark_mode_live(wv, enabled);
+        }
+        self.set_toast(format!("Dark {}", if enabled { "ON" } else { "OFF" }));
+    }
+
+    fn sync_all_tab_adblock_filters(&self) {
+        let cfg = self.config.borrow();
+        for tab in &self.tabs {
+            if let Some(wv) = &tab.webview {
+                let dom = extract_domain(&tab.url);
+                sync_adblock_resource_filters(wv, cfg.is_adblock_enabled_for_domain(&dom));
+            }
+        }
+    }
+
+    fn toggle_adblock_current_site(&mut self) {
+        let domain = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| {
+                if t.url.starts_with("lite://") {
+                    String::new()
+                } else {
+                    extract_domain(&t.url)
+                }
+            })
+            .unwrap_or_default();
+
+        if domain.is_empty() {
+            self.toggle_adblock_global();
+            return;
+        }
+
+        let enabled = self.config.borrow_mut().toggle_adblock_for_domain(&domain);
+        let global_on = self.config.borrow().adblock_enabled;
+        self.adblock.borrow_mut().set_enabled(global_on);
+        self.sync_all_tab_adblock_filters();
+        self.set_toast(format!(
+            "Adblock {} on {}",
+            if enabled { "ON" } else { "OFF" },
+            domain
+        ));
+        self.reload_or_stop();
+    }
+
+    fn toggle_adblock_global(&mut self) {
+        let next = {
+            let mut ab = self.adblock.borrow_mut();
+            let n = !ab.is_enabled();
+            ab.set_enabled(n);
+            n
+        };
+        {
+            let mut cfg = self.config.borrow_mut();
+            cfg.adblock_enabled = next;
+            cfg.save();
+        }
+        // Dynamically add/remove WebResourceRequested filter across all live tabs
+        // so disabling adblock gives ZERO COM IPC overhead on network requests!
+        self.sync_all_tab_adblock_filters();
+        self.set_toast(format!("Global Adblock {}", if next { "ON" } else { "OFF" }));
+        self.reload_or_stop();
+    }
+
+    fn toggle_reader_active(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if !tab.url.starts_with("lite://") {
+                if let Some(wv) = &tab.webview {
+                    toggle_reader_mode(wv);
+                }
+            }
+        }
+    }
+
+    fn toggle_mute_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            if let Some(wv) = &tab.webview {
+                tab.is_muted = toggle_tab_mute(wv);
+                self.repaint();
+            }
+        }
+    }
+
+    fn adjust_zoom(&mut self, delta: Option<f64>) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.zoom_factor = match delta {
+                Some(d) => (tab.zoom_factor + d).clamp(0.5, 3.0),
+                None => 1.0,
+            };
+            if let Some(ctrl) = &tab.controller {
+                unsafe {
+                    let _ = ctrl.SetZoomFactor(tab.zoom_factor);
+                }
+            }
+            let pct = (tab.zoom_factor * 100.0).round() as i32;
+            self.set_toast(format!("Zoom {}%", pct));
+        }
+    }
+
+    fn trigger_find(&self, backwards: bool) {
+        let query = get_window_text(self.find_edit);
+        if query.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(wv) = &tab.webview {
+                if let Ok(q_json) = serde_json::to_string(&query) {
+                    let js = format!(
+                        "window.find({}, false, {}, true, false, false, false);",
+                        q_json,
+                        if backwards { "true" } else { "false" }
+                    );
+                    let h = HSTRING::from(js);
+                    unsafe {
+                        let _ = wv.ExecuteScript(&h, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_find_bar(&mut self, show: bool) {
+        self.find_visible = show;
+        unsafe {
+            let _ = ShowWindow(self.find_edit, if show { SW_SHOW } else { SW_HIDE });
+        }
+        self.update_layout();
+        if show {
+            unsafe {
+                let _ = SetFocus(self.find_edit);
+                SendMessageW(self.find_edit, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
+            }
+        } else {
+            self.focus_active_webview();
+        }
+        self.repaint();
+    }
+
+    fn update_adblock_lists(&mut self) {
+        if self.adblock.borrow().is_updating() {
+            self.set_toast("Updating filters...");
+            return;
+        }
+        self.set_toast("Downloading adblock lists...");
+        let hwnd_raw = self.hwnd.0 as isize;
+        self.adblock.borrow().spawn_update_lists(move |res| {
+            let ok = if res.is_ok() { 1usize } else { 0usize };
+            let count = res.unwrap_or(0);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as _),
+                    WM_APP_ADBLOCK_UPDATED,
+                    WPARAM(ok),
+                    LPARAM(count as isize),
+                );
+            }
+        });
+    }
+
+    fn handle_web_message(&mut self, tab_id: u64, source_url: &str, raw_json: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+            return;
+        };
+        let Some(msg_type) = val.get("type").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let tab_idx = self.tabs.iter().position(|t| t.id == tab_id);
+        let (tab_url, tab_private) = tab_idx
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| (t.url.as_str(), t.is_private))
+            .unwrap_or(("", false));
+
+        // STRICT ORIGIN LOCKDOWN:
+        // Only internal `lite://` pages (rendered via NavigateToString -> source "about:blank")
+        // may invoke privileged browser settings/importer/navigation messages!
+        let is_internal_origin = tab_url.starts_with("lite://")
+            && (source_url.is_empty() || source_url == "about:blank");
+
+        if msg_type == "save_captured_password" {
+            // Only accept login capture from HTTPS top-level origins on non-private tabs, with explicit confirmation
+            if tab_private || !source_url.starts_with("https://") {
+                return;
+            }
+            let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let username = val.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let password = val.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if url.starts_with("https://") && !password.is_empty() {
+                let dom = extract_domain(&url);
+                let prompt = HSTRING::from(format!(
+                    "Save login for {} ({}) to your DPAPI-encrypted vault?",
+                    dom,
+                    if username.is_empty() { "no username" } else { &username }
+                ));
+                let resp = unsafe {
+                    MessageBoxW(
+                        self.hwnd,
+                        &prompt,
+                        w!("Save Password - LiteBrowser RS"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    )
+                };
+                if resp == IDYES {
+                    self.vault
+                        .borrow_mut()
+                        .add_or_update(title, url, username, password);
+                    self.set_toast("Saved login to vault");
+                }
+            }
+            return;
+        }
+
+        if !is_internal_origin {
+            return;
+        }
+
+        match msg_type {
+            "navigate" => {
+                if let Some(target) = val.get("value").and_then(|v| v.as_str()) {
+                    if let Some(idx) = tab_idx {
+                        self.active_tab = idx;
+                    }
+                    self.navigate_active(target);
+                }
+            }
+            "pin_site" => {
+                let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if !url.is_empty() {
+                    self.config.borrow_mut().pin_site(title, url);
+                    if let Some(idx) = tab_idx {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
+            }
+            "remove_top_site" => {
+                if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+                    self.config.borrow_mut().remove_top_site(url);
+                    if let Some(idx) = tab_idx {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
+            }
+            "set_search_engine" => {
+                if let Some(idx) = val.get("index").and_then(|v| v.as_u64()) {
+                    let mut cfg = self.config.borrow_mut();
+                    if (idx as usize) < cfg.search_engines.len() {
+                        cfg.selected_search_engine = idx as usize;
+                        cfg.save();
+                    }
+                }
+                self.repaint();
+            }
+            "add_search_engine" => {
+                let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let short = val.get("short_label").and_then(|v| v.as_str()).unwrap_or("");
+                let tpl = val.get("url_template").and_then(|v| v.as_str()).unwrap_or("");
+                self.config.borrow_mut().add_search_engine(name, short, tpl);
+                if let Some(idx) = tab_idx {
+                    self.refresh_internal_tab(idx);
+                }
+                self.repaint();
+            }
+            "set_home_url" => {
+                if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.home_url = if url.trim().is_empty() {
+                        "lite://newtab".to_string()
+                    } else {
+                        url.trim().to_string()
+                    };
+                    cfg.save();
+                }
+                self.set_toast("Saved start page");
+            }
+            "set_bookmarks_bar" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.show_bookmarks_bar = en;
+                        cfg.save();
+                    }
+                    self.update_layout();
+                    self.repaint();
+                }
+            }
+            "set_restore_session" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.restore_session = en;
+                    cfg.save();
+                }
+            }
+            "set_https_only" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.https_only_mode = en;
+                    cfg.save();
+                }
+            }
+            "set_malware_protection" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    self.adblock.borrow_mut().set_malware_enabled(en);
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.malware_protection = en;
+                    cfg.save();
+                }
+            }
+            "set_strip_tracking" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.strip_tracking_params = en;
+                    cfg.save();
+                }
+            }
+            "clear_permissions" => {
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.site_permissions.clear();
+                    cfg.save();
+                }
+                self.set_toast("Permissions reset");
+                if let Some(idx) = tab_idx {
+                    self.refresh_internal_tab(idx);
+                }
+            }
+            "register_default_browser" => {
+                register_windows_default_browser();
+                self.set_toast("Registered — pick LiteBrowser RS");
+            }
+            "set_low_ram_mode" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.low_ram_mode = en;
+                        cfg.save();
+                    }
+                    self.set_toast(format!("Low-RAM {}", if en { "ON" } else { "OFF" }));
+                }
+            }
+            "set_ram_ceiling" => {
+                if let Some(mb) = val.get("mb").and_then(|v| v.as_u64()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.ram_ceiling_mb = mb.clamp(150, 4096);
+                    cfg.save();
+                }
+            }
+            "set_dark_default" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.dark_mode_default_on = en;
+                    cfg.save();
+                }
+                self.repaint();
+            }
+            "remove_dark_exception" => {
+                if let Some(domain) = val.get("domain").and_then(|v| v.as_str()) {
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.dark_mode_disabled_domains.remove(domain);
+                        cfg.save();
+                    }
+                    if let Some(idx) = tab_idx {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
+            }
+            "set_adblock" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    self.adblock.borrow_mut().set_enabled(en);
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.adblock_enabled = en;
+                        cfg.save();
+                    }
+                    self.sync_all_tab_adblock_filters();
+                    self.repaint();
+                }
+            }
+            "update_adblock" => self.update_adblock_lists(),
+            "set_sleep_timeouts" => {
+                let soft = val.get("soft_mins").and_then(|v| v.as_u64()).unwrap_or(5).max(1);
+                let hard = val
+                    .get("hard_mins")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .max(soft + 1);
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.soft_sleep_secs = soft * 60;
+                    cfg.hard_discard_secs = hard * 60;
+                    cfg.save();
+                }
+                self.set_toast(format!("Sleep: {}m / {}m", soft, hard));
+            }
+            "clear_history" => {
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.history.clear();
+                    cfg.save();
+                }
+                self.set_toast("History cleared");
+            }
+            "import_browser" => {
+                let bid = val.get("browser_id").and_then(|v| v.as_str()).unwrap_or("");
+                let do_bm = val.get("bookmarks").and_then(|v| v.as_bool()).unwrap_or(true);
+                let do_hist = val.get("history").and_then(|v| v.as_bool()).unwrap_or(true);
+                if let Some(browser) = detect_installed_browsers().into_iter().find(|b| b.id == bid)
+                {
+                    let mut bm_added = 0usize;
+                    let mut hist_added = 0usize;
+                    if do_bm {
+                        let bms = import_browser_bookmarks(&browser);
+                        bm_added = self.config.borrow_mut().merge_bookmarks(bms);
+                    }
+                    if do_hist {
+                        let hist = import_browser_history(&browser, 250);
+                        hist_added = self.config.borrow_mut().merge_history(hist);
+                    }
+                    self.set_toast(format!(
+                        "Imported {} bookmarks, {} history",
+                        bm_added, hist_added
+                    ));
+                    self.repaint();
+                }
+            }
+            "import_bookmarks_html_file" => {
+                if let Some(path) = pick_open_file(
+                    self.hwnd,
+                    "Import Bookmarks HTML",
+                    &[
+                        ("HTML Bookmarks (*.html;*.htm)", "*.html;*.htm"),
+                        ("All Files (*.*)", "*.*"),
+                    ],
+                ) {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let bms = import_html_bookmarks(&raw);
+                        let added = self.config.borrow_mut().merge_bookmarks(bms);
+                        self.set_toast(format!("Imported {} bookmarks", added));
+                    }
+                }
+            }
+            "import_passwords_csv_file" => {
+                if let Some(path) = pick_open_file(
+                    self.hwnd,
+                    "Import Passwords CSV",
+                    &[("CSV Files (*.csv)", "*.csv"), ("All Files (*.*)", "*.*")],
+                ) {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let pws = import_passwords_csv(&raw);
+                        let added = self.vault.borrow_mut().merge(pws);
+                        self.set_toast(format!("Encrypted {} passwords", added));
+                        if let Some(idx) = tab_idx {
+                            self.refresh_internal_tab(idx);
+                        }
+                    }
+                }
+            }
+            "add_password" => {
+                let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let username = val
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let password = val
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = extract_domain(&url);
+                self.vault
+                    .borrow_mut()
+                    .add_or_update(name, url, username, password);
+                self.set_toast("Saved to DPAPI vault");
+                if let Some(idx) = tab_idx {
+                    self.refresh_internal_tab(idx);
+                }
+            }
+            "delete_password" => {
+                if let Some(idx_del) = val.get("index").and_then(|v| v.as_u64()) {
+                    self.vault.borrow_mut().delete(idx_del as usize);
+                    if let Some(idx) = tab_idx {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
+            }
+            "import_cookies_text" => {
+                let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let cookies = parse_netscape_cookies(text);
+                let count = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|t| t.webview.as_ref())
+                    .map(|wv| import_netscape_cookies(wv, &cookies))
+                    .unwrap_or(0);
+                self.set_toast(format!("Imported {} cookies", count));
+            }
+            "import_cookies_file" => {
+                if let Some(path) = pick_open_file(
+                    self.hwnd,
+                    "Import Netscape cookies.txt",
+                    &[("Cookies Files (*.txt)", "*.txt"), ("All Files (*.*)", "*.*")],
+                ) {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let cookies = parse_netscape_cookies(&raw);
+                        let count = self
+                            .tabs
+                            .get(self.active_tab)
+                            .and_then(|t| t.webview.as_ref())
+                            .map(|wv| import_netscape_cookies(wv, &cookies))
+                            .unwrap_or(0);
+                        self.set_toast(format!("Imported {} cookies", count));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn process_webview_events(&mut self) {
+        let drained: Vec<WebViewEvent> = self.events.borrow_mut().drain(..).collect();
+        let mut need_repaint = false;
+
+        for ev in drained {
+            match ev {
+                WebViewEvent::ControllerReady {
+                    tab_id,
+                    controller,
+                    webview,
+                } => {
+                    let bounds = self.content_rect();
+                    if let Some((idx, tab)) =
+                        self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == tab_id)
+                    {
+                        let is_active = idx == self.active_tab;
+                        if is_active {
+                            show_webview(&controller, bounds, false);
+                        } else {
+                            unsafe {
+                                let _ = controller.SetBounds(bounds);
+                                let _ = controller.SetIsVisible(false);
+                            }
+                        }
+                        tab.controller = Some(controller);
+                        tab.webview = Some(webview);
+                        need_repaint = true;
+                    }
+                }
+                WebViewEvent::TitleChanged { tab_id, title } => {
+                    if let Some((idx, tab)) =
+                        self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == tab_id)
+                    {
+                        if !title.is_empty() && title != "about:blank" {
+                            tab.title = title;
+                            if idx == self.active_tab {
+                                self.update_window_title();
+                            }
+                            need_repaint = true;
+                        }
+                    }
+                }
+                WebViewEvent::UrlChanged { tab_id, url } => {
+                    if let Some((idx, tab)) =
+                        self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == tab_id)
+                    {
+                        tab.url = url;
+                        if idx == self.active_tab {
+                            self.sync_omnibox_from_active_tab();
+                        }
+                        need_repaint = true;
+                    }
+                }
+                WebViewEvent::NavigationStarting { tab_id, url } => {
+                    if let Some((idx, tab)) =
+                        self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == tab_id)
+                    {
+                        tab.is_loading = true;
+                        tab.url = url;
+                        tab.blocked_count = 0;
+                        if idx == self.active_tab {
+                            self.sync_omnibox_from_active_tab();
+                        }
+                        need_repaint = true;
+                    }
+                }
+                WebViewEvent::NavigationCompleted {
+                    tab_id,
+                    can_back,
+                    can_forward,
+                    url,
+                } => {
+                    let mut history_item = None;
+                    if let Some((idx, tab)) =
+                        self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == tab_id)
+                    {
+                        tab.is_loading = false;
+                        tab.can_go_back = can_back;
+                        tab.can_go_forward = can_forward;
+                        if !url.is_empty() {
+                            tab.url = url;
+                            if !tab.is_private {
+                                history_item = Some((tab.title.clone(), tab.url.clone()));
+                            }
+                        }
+                        if idx == self.active_tab {
+                            self.sync_omnibox_from_active_tab();
+                            self.update_window_title();
+                        }
+                        need_repaint = true;
+                    }
+                    if let Some((title, url)) = history_item {
+                        self.config.borrow_mut().record_history(&title, &url);
+                    }
+                }
+                WebViewEvent::ResourceBlocked { tab_id } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.blocked_count += 1;
+                        need_repaint = true;
+                    }
+                }
+                WebViewEvent::AudioStateChanged {
+                    tab_id,
+                    playing,
+                    muted,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.is_playing_audio = playing;
+                        tab.is_muted = muted;
+                        need_repaint = true;
+                    }
+                }
+                WebViewEvent::OpenNewTab { url } => {
+                    self.open_new_tab(Some(url), false);
+                    need_repaint = true;
+                }
+                WebViewEvent::WebMessage {
+                    tab_id,
+                    source_url,
+                    json,
+                } => {
+                    self.handle_web_message(tab_id, &source_url, &json);
+                    need_repaint = true;
+                }
+            }
+        }
+
+        if need_repaint {
+            self.repaint();
+        }
+    }
+
+    fn update_window_title(&self) {
+        let tab_title = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.title.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("LiteBrowser");
+        let title = format!("{} - LiteBrowser RS", tab_title);
+        let h = HSTRING::from(title);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &h);
+        }
+    }
+
+    fn nav_right_metrics(&self, w: i32) -> (i32, i32) {
+        let pad = self.scale(8);
+        let btn_sq = self.nav_control_height();
+        let gap = self.scale(4);
+        let se_w = self.scale(48);
+
+        let left_end = pad + btn_sq * 3 + gap * 3 + se_w + gap;
+        // Right controls: [Reader] [Dark] [Ad] [Star] [Menu], all btn_sq × btn_sq
+        let right_total = btn_sq * 5 + gap * 4 + pad;
+        let right_start = (w - right_total - gap).max(left_end + self.scale(100));
+        (left_end, right_start)
+    }
+
+    fn update_layout(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(400);
+        let nav_top = self.tab_bar_height();
+        let nav_h = self.nav_bar_height();
+
+        let (left_end, right_start) = self.nav_right_metrics(w);
+        let omni_w = (right_start - left_end).max(self.scale(100));
+        let omni_h = self.scale(18);
+        let omni_y = nav_top + (nav_h - omni_h) / 2;
+
+        unsafe {
+            let _ = MoveWindow(
+                self.omnibox,
+                left_end + self.scale(28),
+                omni_y,
+                (omni_w - self.scale(36)).max(60),
+                omni_h,
+                true,
+            );
+        }
+
+        if self.find_visible {
+            let find_top = nav_top + nav_h + self.bookmarks_bar_height();
+            let fh = self.find_bar_height();
+            let eh = self.scale(18);
+            unsafe {
+                let _ = MoveWindow(
+                    self.find_edit,
+                    self.scale(56),
+                    find_top + (fh - eh) / 2,
+                    self.scale(240),
+                    eh,
+                    true,
+                );
+            }
+        }
+
+        let content = self.content_rect();
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(ctrl) = &tab.controller {
+                unsafe {
+                    let _ = ctrl.SetBounds(content);
+                    let _ = ctrl.NotifyParentWindowPositionChanged();
+                }
+            }
+        }
+    }
+
+    fn notify_webview_moved(&self) {
+        self.hide_popups();
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(ctrl) = &tab.controller {
+                unsafe {
+                    let _ = ctrl.NotifyParentWindowPositionChanged();
+                }
+            }
+        }
+    }
+
+    fn handle_shortcut(&mut self, sc: usize) {
+        match sc {
+            SHORTCUT_NEW_TAB => self.open_new_tab(None, true),
+            SHORTCUT_NEW_PRIVATE_TAB => self.open_new_private_tab(),
+            SHORTCUT_CLOSE_TAB => {
+                let idx = self.active_tab;
+                self.close_tab(idx);
+            }
+            SHORTCUT_FOCUS_OMNIBOX => self.focus_omnibox(),
+            SHORTCUT_REOPEN_TAB => self.reopen_closed_tab(),
+            SHORTCUT_NEXT_TAB => {
+                if !self.tabs.is_empty() {
+                    let next = (self.active_tab + 1) % self.tabs.len();
+                    self.switch_to_tab(next);
+                }
+            }
+            SHORTCUT_PREV_TAB => {
+                if !self.tabs.is_empty() {
+                    let prev = if self.active_tab == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        self.active_tab - 1
+                    };
+                    self.switch_to_tab(prev);
+                }
+            }
+            SHORTCUT_RELOAD => self.reload_or_stop(),
+            SHORTCUT_FIND => self.toggle_find_bar(!self.find_visible),
+            SHORTCUT_ZOOM_IN => self.adjust_zoom(Some(0.1)),
+            SHORTCUT_ZOOM_OUT => self.adjust_zoom(Some(-0.1)),
+            SHORTCUT_ZOOM_RESET => self.adjust_zoom(None),
+            SHORTCUT_BACK => self.go_back(),
+            SHORTCUT_FORWARD => self.go_forward(),
+            SHORTCUT_TOGGLE_BOOKMARKS => {
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.show_bookmarks_bar = !cfg.show_bookmarks_bar;
+                    cfg.save();
+                }
+                self.update_layout();
+                self.repaint();
+            }
+            SHORTCUT_COMMAND_PALETTE => self.open_command_palette(),
+            SHORTCUT_READER_MODE => self.toggle_reader_active(),
+            _ => {}
+        }
+    }
+
+    fn go_back(&self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(wv) = &tab.webview {
+                unsafe {
+                    let _ = wv.GoBack();
+                }
+            }
+        }
+    }
+
+    fn go_forward(&self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(wv) = &tab.webview {
+                unsafe {
+                    let _ = wv.GoForward();
+                }
+            }
+        }
+    }
+
+    fn reload_or_stop(&self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.url.starts_with("lite://") {
+                self.refresh_internal_tab(self.active_tab);
+                return;
+            }
+            if let Some(wv) = &tab.webview {
+                unsafe {
+                    if tab.is_loading {
+                        let _ = wv.Stop();
+                    } else {
+                        let _ = wv.Reload();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_downloads_dialog(&self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if let Some(wv) = &tab.webview {
+                if let Ok(wv9) = wv.cast::<ICoreWebView2_9>() {
+                    unsafe {
+                        let _ = wv9.OpenDefaultDownloadDialog();
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_menu_command(&mut self, id: u32) {
+        match id {
+            CMD_NEW_TAB => self.open_new_tab(None, true),
+            CMD_NEW_PRIVATE_TAB => self.open_new_private_tab(),
+            CMD_REOPEN_TAB => self.reopen_closed_tab(),
+            CMD_FIND => self.toggle_find_bar(true),
+            CMD_COMMAND_PALETTE => self.open_command_palette(),
+            CMD_READER_MODE => self.toggle_reader_active(),
+            CMD_TOGGLE_BOOKMARKS => self.handle_shortcut(SHORTCUT_TOGGLE_BOOKMARKS),
+            CMD_DOWNLOADS => self.open_downloads_dialog(),
+            CMD_SLEEP_BG => self.sleep_all_background_tabs(false),
+            CMD_DISCARD_BG => self.sleep_all_background_tabs(true),
+            CMD_LOW_RAM_MODE => {
+                let next = {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.low_ram_mode = !cfg.low_ram_mode;
+                    cfg.save();
+                    cfg.low_ram_mode
+                };
+                self.set_toast(format!("Low-RAM {}", if next { "ON" } else { "OFF" }));
+            }
+            CMD_TOGGLE_AUTO_PIP => {
+                let next = {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.auto_pip_on_tab_switch = !cfg.auto_pip_on_tab_switch;
+                    cfg.save();
+                    cfg.auto_pip_on_tab_switch
+                };
+                self.set_toast(format!("Auto PiP {}", if next { "ON" } else { "OFF" }));
+            }
+            CMD_UPDATE_ADBLOCK => self.update_adblock_lists(),
+            CMD_ZOOM_IN => self.adjust_zoom(Some(0.1)),
+            CMD_ZOOM_OUT => self.adjust_zoom(Some(-0.1)),
+            CMD_ZOOM_RESET => self.adjust_zoom(None),
+            CMD_SETTINGS => self.open_settings_tab(),
+            x if x >= CMD_HISTORY_BASE => {
+                let idx = (x - CMD_HISTORY_BASE) as usize;
+                let url = self.config.borrow().history.get(idx).map(|h| h.url.clone());
+                if let Some(u) = url {
+                    self.open_new_tab(Some(u), false);
+                }
+            }
+            x if x >= CMD_BOOKMARK_BASE => {
+                let idx = (x - CMD_BOOKMARK_BASE) as usize;
+                let url = self
+                    .config
+                    .borrow()
+                    .bookmarks
+                    .get(idx)
+                    .map(|b| b.url.clone());
+                if let Some(u) = url {
+                    self.open_new_tab(Some(u), false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn show_search_engine_menu(&mut self, anchor: RECT) {
+        let mut entries = Vec::new();
+        {
+            let cfg = self.config.borrow();
+            for (i, se) in cfg.search_engines.iter().enumerate() {
+                entries.push(DarkMenuEntry::check_item(
+                    CMD_SEARCH_ENGINE_BASE + i as u32,
+                    "",
+                    format!("{} ({})", se.name, se.short_label),
+                    "",
+                    i == cfg.selected_search_engine,
+                ));
+            }
+        }
+        let mut pt = POINT {
+            x: anchor.left,
+            y: anchor.bottom + self.scale(4),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let cmd_id = show_dark_menu(
+            self.hwnd,
+            pt.x,
+            pt.y,
+            false,
+            210,
+            self.dpi,
+            self.font_ui,
+            self.font_small,
+            self.font_icon_sm,
+            entries,
+        );
+        if cmd_id >= CMD_SEARCH_ENGINE_BASE {
+            let idx = (cmd_id - CMD_SEARCH_ENGINE_BASE) as usize;
+            let name = {
+                let mut cfg = self.config.borrow_mut();
+                if idx < cfg.search_engines.len() {
+                    cfg.selected_search_engine = idx;
+                    cfg.save();
+                    Some(cfg.search_engines[idx].name.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(name) = name {
+                self.set_toast(format!("Search: {}", name));
+                self.refresh_internal_tab(self.active_tab);
+            }
+        }
+    }
+
+    fn show_adblock_menu(&mut self, anchor: RECT) {
+        let (enabled, rules, total_blocked) = {
+            let ab = self.adblock.borrow();
+            (ab.is_enabled(), ab.loaded_rule_count(), ab.total_blocked())
+        };
+        let tab_blocked = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.blocked_count)
+            .unwrap_or(0);
+        let cur_domain = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| {
+                if t.url.starts_with("lite://") {
+                    String::new()
+                } else {
+                    extract_domain(&t.url)
+                }
+            })
+            .unwrap_or_default();
+
+        let mut entries = Vec::new();
+        if !cur_domain.is_empty() {
+            let site_on = self
+                .config
+                .borrow()
+                .is_adblock_enabled_for_domain(&cur_domain);
+            entries.push(DarkMenuEntry::check_item(
+                CMD_TOGGLE_ADBLOCK_SITE,
+                if site_on { RI_SHIELD_CHECK } else { RI_SHIELD_OFF },
+                format!("Adblock on {}", cur_domain),
+                "",
+                site_on,
+            ));
+        }
+        entries.push(DarkMenuEntry::check_item(
+            CMD_TOGGLE_ADBLOCK,
+            if enabled { RI_SHIELD_CHECK } else { RI_SHIELD_OFF },
+            format!("Global Adblock ({} / {} blocked)", tab_blocked, total_blocked),
+            "",
+            enabled,
+        ));
+        entries.push(DarkMenuEntry::Separator);
+        entries.push(DarkMenuEntry::item(
+            CMD_UPDATE_ADBLOCK,
+            RI_REFRESH,
+            format!("Update Filter Lists ({} rules)", rules),
+            "",
+        ));
+
+        let mut pt = POINT {
+            x: anchor.right,
+            y: anchor.bottom + self.scale(4),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let cmd = show_dark_menu(
+            self.hwnd,
+            pt.x,
+            pt.y,
+            true,
+            290,
+            self.dpi,
+            self.font_ui,
+            self.font_small,
+            self.font_icon_sm,
+            entries,
+        );
+        match cmd {
+            CMD_TOGGLE_ADBLOCK_SITE => self.toggle_adblock_current_site(),
+            CMD_TOGGLE_ADBLOCK => self.toggle_adblock_global(),
+            CMD_UPDATE_ADBLOCK => self.update_adblock_lists(),
+            _ => {}
+        }
+    }
+
+    fn show_main_menu(&mut self, anchor: RECT) {
+        let (show_bm, low_ram, auto_pip, bm_entries, hist_entries) = {
+            let cfg = self.config.borrow();
+            let bm: Vec<DarkMenuEntry> = cfg
+                .bookmarks
+                .iter()
+                .take(40)
+                .enumerate()
+                .map(|(i, b)| {
+                    DarkMenuEntry::item(
+                        CMD_BOOKMARK_BASE + i as u32,
+                        RI_STAR_FILL,
+                        truncate_str(&b.title, 40),
+                        "",
+                    )
+                })
+                .collect();
+            let hist: Vec<DarkMenuEntry> = cfg
+                .history
+                .iter()
+                .take(30)
+                .enumerate()
+                .map(|(i, h)| {
+                    DarkMenuEntry::item(
+                        CMD_HISTORY_BASE + i as u32,
+                        RI_REFRESH,
+                        truncate_str(&h.title, 42),
+                        "",
+                    )
+                })
+                .collect();
+            (
+                cfg.show_bookmarks_bar,
+                cfg.low_ram_mode,
+                cfg.auto_pip_on_tab_switch,
+                bm,
+                hist,
+            )
+        };
+
+        let entries = vec![
+            DarkMenuEntry::item(CMD_NEW_TAB, RI_ADD, "New Tab", "Ctrl+T"),
+            DarkMenuEntry::item(
+                CMD_NEW_PRIVATE_TAB,
+                RI_PRIVATE,
+                "New Private Tab",
+                "Ctrl+Shift+N",
+            ),
+            DarkMenuEntry::item(
+                CMD_REOPEN_TAB,
+                RI_REFRESH,
+                "Reopen Closed Tab",
+                "Ctrl+Shift+T",
+            ),
+            DarkMenuEntry::item(CMD_COMMAND_PALETTE, RI_MENU, "Command Palette", "Ctrl+K"),
+            DarkMenuEntry::item(CMD_READER_MODE, RI_BOOK_OPEN, "Reader Mode", "Ctrl+Alt+R"),
+            DarkMenuEntry::item(CMD_FIND, "", "Find in Page", "Ctrl+F"),
+            DarkMenuEntry::Separator,
+            DarkMenuEntry::check_item(
+                CMD_TOGGLE_BOOKMARKS,
+                RI_STAR_LINE,
+                "Show Bookmarks Bar",
+                "Ctrl+Shift+B",
+                show_bm,
+            ),
+            DarkMenuEntry::submenu(RI_STAR_FILL, "Bookmarks", bm_entries),
+            DarkMenuEntry::submenu(RI_REFRESH, "Recent History", hist_entries),
+            DarkMenuEntry::item(CMD_DOWNLOADS, RI_ARROW_DOWN, "Downloads", ""),
+            DarkMenuEntry::Separator,
+            DarkMenuEntry::check_item(
+                CMD_TOGGLE_AUTO_PIP,
+                RI_VOLUME_UP,
+                "Auto Picture-in-Picture on Tab Switch",
+                "",
+                auto_pip,
+            ),
+            DarkMenuEntry::check_item(
+                CMD_LOW_RAM_MODE,
+                RI_MOON,
+                "Aggressive Low-RAM Mode",
+                "",
+                low_ram,
+            ),
+            DarkMenuEntry::item(CMD_SLEEP_BG, RI_MOON, "Soft-Sleep Background Tabs", ""),
+            DarkMenuEntry::item(
+                CMD_DISCARD_BG,
+                RI_CLOSE,
+                "Hard-Discard Background Tabs (~0 MB)",
+                "",
+            ),
+            DarkMenuEntry::item(
+                CMD_UPDATE_ADBLOCK,
+                RI_SHIELD_CHECK,
+                "Update Adblock Filter Lists",
+                "",
+            ),
+            DarkMenuEntry::Separator,
+            DarkMenuEntry::item(CMD_ZOOM_IN, RI_ADD, "Zoom In", "Ctrl++"),
+            DarkMenuEntry::item(CMD_ZOOM_OUT, RI_MINIMIZE, "Zoom Out", "Ctrl+-"),
+            DarkMenuEntry::item(CMD_ZOOM_RESET, "", "Reset Zoom", "Ctrl+0"),
+            DarkMenuEntry::Separator,
+            DarkMenuEntry::item(
+                CMD_SETTINGS,
+                RI_LOCK,
+                "Settings, Passwords & Importers",
+                "",
+            ),
+        ];
+
+        let mut pt = POINT {
+            x: anchor.right,
+            y: anchor.bottom + self.scale(4),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let cmd = show_dark_menu(
+            self.hwnd,
+            pt.x,
+            pt.y,
+            true,
+            290,
+            self.dpi,
+            self.font_ui,
+            self.font_small,
+            self.font_icon_sm,
+            entries,
+        );
+        self.run_menu_command(cmd);
+    }
+
+    fn show_tab_context_menu(&mut self, tab_idx: usize, x: i32, y: i32) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let muted = self.tabs[tab_idx].is_muted;
+        let entries = vec![
+            DarkMenuEntry::item(
+                CMD_TAB_MUTE,
+                if muted { RI_VOLUME_UP } else { RI_VOLUME_MUTE },
+                if muted { "Unmute Tab" } else { "Mute Tab" },
+                "",
+            ),
+            DarkMenuEntry::item(
+                CMD_TAB_SLEEP,
+                RI_MOON,
+                "Soft Sleep Tab (Preserve State)",
+                "",
+            ),
+            DarkMenuEntry::item(CMD_TAB_DISCARD, RI_CLOSE, "Hard Discard Tab (~0 MB)", ""),
+            DarkMenuEntry::Separator,
+            DarkMenuEntry::item(CMD_TAB_DUPLICATE, RI_ADD, "Duplicate Tab", ""),
+            DarkMenuEntry::item(CMD_TAB_CLOSE, RI_CLOSE, "Close Tab", "Ctrl+W"),
+            DarkMenuEntry::item(CMD_TAB_CLOSE_OTHERS, RI_CLOSE, "Close Other Tabs", ""),
+        ];
+
+        let mut pt = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let cmd = show_dark_menu(
+            self.hwnd,
+            pt.x,
+            pt.y,
+            false,
+            240,
+            self.dpi,
+            self.font_ui,
+            self.font_small,
+            self.font_icon_sm,
+            entries,
+        );
+
+        match cmd {
+            CMD_TAB_MUTE => self.toggle_mute_tab(tab_idx),
+            CMD_TAB_SLEEP => {
+                if tab_idx == self.active_tab && self.tabs.len() > 1 {
+                    let next = if tab_idx == 0 { 1 } else { tab_idx - 1 };
+                    self.switch_to_tab(next);
+                    }
+                    self.soft_sleep_tab(tab_idx);
+                }
+                CMD_TAB_DISCARD => {
+                    if tab_idx == self.active_tab && self.tabs.len() > 1 {
+                        let next = if tab_idx == 0 { 1 } else { tab_idx - 1 };
+                        self.switch_to_tab(next);
+                    }
+                    self.hard_discard_tab(tab_idx);
+                }
+                CMD_TAB_DUPLICATE => {
+                    let url = self.tabs[tab_idx].url.clone();
+                    self.open_new_tab(Some(url), false);
+                }
+                CMD_TAB_CLOSE => self.close_tab(tab_idx),
+                CMD_TAB_CLOSE_OTHERS => {
+                    self.switch_to_tab(tab_idx);
+                    for i in (0..self.tabs.len()).rev() {
+                        if i != self.active_tab {
+                            self.close_tab(i);
+                        }
+                    }
+                }
+                _ => {}
+            }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> (HitTarget, RECT) {
+        for br in self.hit_rects.iter().rev() {
+            if x >= br.rect.left && x <= br.rect.right && y >= br.rect.top && y <= br.rect.bottom {
+                return (br.target, br.rect);
+            }
+        }
+        (HitTarget::None, RECT::default())
+    }
+
+    fn on_left_click(&mut self, x: i32, y: i32) {
+        self.hide_popups();
+        let (target, rect) = self.hit_test(x, y);
+        match target {
+            HitTarget::Tab(i) => self.switch_to_tab(i),
+            HitTarget::TabClose(i) => self.close_tab(i),
+            HitTarget::TabAudio(i) => self.toggle_mute_tab(i),
+            HitTarget::NewTab => self.open_new_tab(None, true),
+            HitTarget::WinMin => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            HitTarget::WinMax => unsafe {
+                if IsZoomed(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                }
+            },
+            HitTarget::WinClose => unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            HitTarget::Back => self.go_back(),
+            HitTarget::Forward => self.go_forward(),
+            HitTarget::Reload => self.reload_or_stop(),
+            HitTarget::SearchEngine => self.show_search_engine_menu(rect),
+            HitTarget::ReaderMode => self.toggle_reader_active(),
+            HitTarget::DarkMode => self.toggle_dark_mode_current_site(),
+            HitTarget::Adblock => self.toggle_adblock_current_site(),
+            HitTarget::BookmarkStar => {
+                if let Some(tab) = self.tabs.get(self.active_tab) {
+                    if !tab.url.starts_with("lite://") {
+                        let added = self
+                            .config
+                            .borrow_mut()
+                            .toggle_bookmark(&tab.title, &tab.url);
+                        self.set_toast(if added { "Bookmarked" } else { "Unbookmarked" });
+                    }
+                }
+            }
+            HitTarget::Menu => self.show_main_menu(rect),
+            HitTarget::BookmarkItem(i) => {
+                let url = self
+                    .config
+                    .borrow()
+                    .bookmarks
+                    .get(i)
+                    .map(|b| b.url.clone());
+                if let Some(u) = url {
+                    self.navigate_active(&u);
+                }
+            }
+            HitTarget::FindPrev => self.trigger_find(true),
+            HitTarget::FindNext => self.trigger_find(false),
+            HitTarget::FindClose => self.toggle_find_bar(false),
+            HitTarget::None => {}
+        }
+    }
+
+    fn on_middle_click(&mut self, x: i32, y: i32) {
+        let (target, _) = self.hit_test(x, y);
+        match target {
+            HitTarget::Tab(i) | HitTarget::TabClose(i) | HitTarget::TabAudio(i) => {
+                self.close_tab(i)
+            }
+            _ => {}
+        }
+    }
+
+    fn on_right_click(&mut self, x: i32, y: i32) {
+        let (target, rect) = self.hit_test(x, y);
+        match target {
+            HitTarget::Tab(i) | HitTarget::TabClose(i) | HitTarget::TabAudio(i) => {
+                self.show_tab_context_menu(i, x, y)
+            }
+            HitTarget::Adblock => self.show_adblock_menu(rect),
+            _ => {}
+        }
+    }
+
+    fn nc_hittest(&self, screen_x: i32, screen_y: i32) -> isize {
+        unsafe {
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            let border = self.scale(6);
+            let maximized = IsZoomed(self.hwnd).as_bool();
+
+            if !maximized {
+                let left = screen_x < wr.left + border;
+                let right = screen_x >= wr.right - border;
+                let top = screen_y < wr.top + border;
+                let bottom = screen_y >= wr.bottom - border;
+                if top && left {
+                    return HTTOPLEFT as isize;
+                }
+                if top && right {
+                    return HTTOPRIGHT as isize;
+                }
+                if bottom && left {
+                    return HTBOTTOMLEFT as isize;
+                }
+                if bottom && right {
+                    return HTBOTTOMRIGHT as isize;
+                }
+                if top {
+                    return HTTOP as isize;
+                }
+                if bottom {
+                    return HTBOTTOM as isize;
+                }
+                if left {
+                    return HTLEFT as isize;
+                }
+                if right {
+                    return HTRIGHT as isize;
+                }
+            }
+
+            let mut pt = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+
+            if pt.y >= 0 && pt.y < self.tab_bar_height() {
+                let (hit, _) = self.hit_test(pt.x, pt.y);
+                if hit == HitTarget::None {
+                    return HTCAPTION as isize;
+                }
+            }
+            HTCLIENT as isize
+        }
+    }
+
+    fn paint(&mut self) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.hwnd, &mut ps);
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut client);
+            let w = (client.right - client.left).max(1);
+            let h = (client.bottom - client.top).max(1);
+            let chrome_h = self.chrome_height().max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, chrome_h);
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+
+            self.hit_rects.clear();
+            SetBkMode(mem_dc, TRANSPARENT);
+
+            // 1. Custom Title + Horizontal Tab Bar
+            let tab_h = self.tab_bar_height();
+            fill_solid(
+                mem_dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: tab_h,
+                },
+                COL_TITLE_BG,
+            );
+
+            let close_w = self.scale(46);
+            let win_btn_w = self.scale(44);
+            let close_r = RECT { left: w - close_w, top: 0, right: w, bottom: tab_h };
+            let max_r = RECT {
+                left: close_r.left - win_btn_w,
+                top: 0,
+                right: close_r.left,
+                bottom: tab_h,
+            };
+            let min_r = RECT {
+                left: max_r.left - win_btn_w,
+                top: 0,
+                right: max_r.left,
+                bottom: tab_h,
+            };
+
+            if self.hover_target == HitTarget::WinMin {
+                fill_solid(mem_dc, min_r, COL_TAB_HOVER);
+            }
+            draw_text(
+                mem_dc,
+                RI_MINIMIZE,
+                min_r,
+                self.font_icon,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.hit_rects.push(ButtonRect { target: HitTarget::WinMin, rect: min_r });
+
+            if self.hover_target == HitTarget::WinMax {
+                fill_solid(mem_dc, max_r, COL_TAB_HOVER);
+            }
+            let max_glyph = if IsZoomed(self.hwnd).as_bool() {
+                RI_RESTORE
+            } else {
+                RI_MAXIMIZE
+            };
+            draw_text(
+                mem_dc,
+                max_glyph,
+                max_r,
+                self.font_icon_sm,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.hit_rects.push(ButtonRect { target: HitTarget::WinMax, rect: max_r });
+
+            if self.hover_target == HitTarget::WinClose {
+                fill_solid(mem_dc, close_r, COL_CLOSE_HOVER);
+            }
+            draw_text(
+                mem_dc,
+                RI_CLOSE,
+                close_r,
+                self.font_icon,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.hit_rects.push(ButtonRect { target: HitTarget::WinClose, rect: close_r });
+
+            // Live RAM pill
+            let ram_text = if let Some((msg, ts)) = &self.status_toast {
+                if ts.elapsed().as_secs() < 4 {
+                    msg.clone()
+                } else {
+                    self.ram_stats.format_compact()
+                }
+            } else {
+                self.ram_stats.format_compact()
+            };
+            let ram_w = self.scale(152);
+            let ram_rect = RECT {
+                left: min_r.left - ram_w - self.scale(10),
+                top: self.scale(8),
+                right: min_r.left - self.scale(10),
+                bottom: tab_h - self.scale(8),
+            };
+            let ram_border = if self.config.borrow().low_ram_mode {
+                COL_ACCENT_ADBLOCK
+            } else {
+                COL_BORDER
+            };
+            draw_rounded_pill(mem_dc, ram_rect, COL_PILL_BG, ram_border, self.scale(8));
+            draw_text(
+                mem_dc,
+                &ram_text,
+                ram_rect,
+                self.font_small,
+                COL_TEXT_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            // Horizontal tabs
+            let drag_reserve = self.scale(48);
+            let tabs_max_right =
+                (ram_rect.left - drag_reserve - self.scale(32)).max(self.scale(140));
+            let tab_count = self.tabs.len().max(1) as i32;
+            let avail_w = (tabs_max_right - self.scale(8)).max(self.scale(80));
+            let tab_w = (avail_w / tab_count).clamp(self.scale(76), self.scale(204));
+
+            let tab_top = self.scale(6);
+            let tab_bottom = tab_h - self.scale(4);
+            let mut x = self.scale(8);
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let is_active = i == self.active_tab;
+                let tr = RECT {
+                    left: x,
+                    top: tab_top,
+                    right: (x + tab_w - self.scale(4)).min(tabs_max_right),
+                    bottom: tab_bottom,
+                };
+                if tr.right <= tr.left + self.scale(28) {
+                    break;
+                }
+                let bg = if is_active {
+                    COL_TAB_ACTIVE
+                } else if self.hover_target == HitTarget::Tab(i)
+                    || self.hover_target == HitTarget::TabClose(i)
+                    || self.hover_target == HitTarget::TabAudio(i)
+                {
+                    COL_TAB_HOVER
+                } else {
+                    COL_TAB_INACTIVE
+                };
+                let border_col = if is_active { COL_BORDER } else { bg };
+                draw_rounded_pill(mem_dc, tr, bg, border_col, self.scale(8));
+                self.hit_rects.push(ButtonRect { target: HitTarget::Tab(i), rect: tr });
+
+                let close_sz = self.scale(18);
+                let close_r = RECT {
+                    left: tr.right - close_sz - self.scale(6),
+                    top: tr.top + (tr.bottom - tr.top - close_sz) / 2,
+                    right: tr.right - self.scale(6),
+                    bottom: tr.top + (tr.bottom - tr.top + close_sz) / 2,
+                };
+                self.hit_rects.push(ButtonRect { target: HitTarget::TabClose(i), rect: close_r });
+
+                let mut text_right = close_r.left - self.scale(4);
+
+                // Per-tab audio / mute speaker button
+                if tab.is_playing_audio || tab.is_muted {
+                    let aud_r = RECT {
+                        left: close_r.left - close_sz - self.scale(2),
+                        top: close_r.top,
+                        right: close_r.left - self.scale(2),
+                        bottom: close_r.bottom,
+                    };
+                    let aud_glyph = if tab.is_muted {
+                        RI_VOLUME_MUTE
+                    } else {
+                        RI_VOLUME_UP
+                    };
+                    let aud_col = if tab.is_muted {
+                        rgb(228, 108, 108)
+                    } else {
+                        rgb(122, 184, 255)
+                    };
+                    draw_text(
+                        mem_dc,
+                        aud_glyph,
+                        aud_r,
+                        self.font_icon_sm,
+                        aud_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::TabAudio(i),
+                        rect: aud_r,
+                    });
+                    text_right = aud_r.left - self.scale(3);
+                }
+
+                let text_r = RECT {
+                    left: tr.left + self.scale(10),
+                    top: tr.top + self.scale(1),
+                    right: text_right,
+                    bottom: tr.bottom - self.scale(1),
+                };
+                let title_col = if is_active {
+                    COL_TEXT
+                } else if tab.state != TabState::Active {
+                    rgb(120, 152, 200)
+                } else {
+                    COL_TEXT_MUTED
+                };
+                draw_text(
+                    mem_dc,
+                    &tab.display_title(),
+                    text_r,
+                    if is_active { self.font_bold } else { self.font_small },
+                    title_col,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+
+                let close_col = if self.hover_target == HitTarget::TabClose(i) {
+                    COL_TEXT
+                } else {
+                    COL_TEXT_MUTED
+                };
+                draw_text(
+                    mem_dc,
+                    RI_CLOSE,
+                    close_r,
+                    self.font_icon_sm,
+                    close_col,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                x += tab_w;
+            }
+
+            // "+" New Tab button
+            let plus_sz = self.scale(26);
+            let plus_r = RECT {
+                left: x + self.scale(2),
+                top: tab_top + (tab_bottom - tab_top - plus_sz) / 2,
+                right: x + self.scale(2) + plus_sz,
+                bottom: tab_top + (tab_bottom - tab_top + plus_sz) / 2,
+            };
+            let plus_bg = if self.hover_target == HitTarget::NewTab {
+                COL_TAB_HOVER
+            } else {
+                COL_TITLE_BG
+            };
+            draw_rounded_pill(mem_dc, plus_r, plus_bg, plus_bg, self.scale(7));
+            draw_text(
+                mem_dc,
+                RI_ADD,
+                plus_r,
+                self.font_icon,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.hit_rects.push(ButtonRect { target: HitTarget::NewTab, rect: plus_r });
+
+            // 2. Navigation Bar
+            let nav_top = tab_h;
+            let nav_h = self.nav_bar_height();
+            fill_solid(
+                mem_dc,
+                RECT { left: 0, top: nav_top, right: w, bottom: nav_top + nav_h },
+                COL_NAV_BG,
+            );
+
+            let pad = self.scale(8);
+            let btn_h = self.nav_control_height();
+            let btn_sq = btn_h;
+            let btn_y = nav_top + (nav_h - btn_h) / 2;
+            let gap = self.scale(4);
+
+            let (can_back, can_fwd, is_loading, cur_url, blocked_tab) = self
+                .tabs
+                .get(self.active_tab)
+                .map(|t| {
+                    (
+                        t.can_go_back,
+                        t.can_go_forward,
+                        t.is_loading,
+                        t.url.clone(),
+                        t.blocked_count,
+                    )
+                })
+                .unwrap_or((false, false, false, String::new(), 0));
+
+            let mut nx = pad;
+            let back_r = RECT { left: nx, top: btn_y, right: nx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(mem_dc, back_r, RI_ARROW_LEFT, HitTarget::Back, can_back, None, None);
+            nx += btn_sq + gap;
+
+            let fwd_r = RECT { left: nx, top: btn_y, right: nx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(mem_dc, fwd_r, RI_ARROW_RIGHT, HitTarget::Forward, can_fwd, None, None);
+            nx += btn_sq + gap;
+
+            let rel_r = RECT { left: nx, top: btn_y, right: nx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(
+                mem_dc,
+                rel_r,
+                if is_loading { RI_CLOSE } else { RI_REFRESH },
+                HitTarget::Reload,
+                true,
+                None,
+                None,
+            );
+            nx += btn_sq + gap;
+
+            let se_w = self.scale(48);
+            let se_r = RECT { left: nx, top: btn_y, right: nx + se_w, bottom: btn_y + btn_h };
+            let se_label = self
+                .config
+                .borrow()
+                .current_search_engine()
+                .short_label
+                .clone();
+            self.draw_text_button(
+                mem_dc,
+                se_r,
+                &format!("{} ▾", se_label),
+                HitTarget::SearchEngine,
+                true,
+                Some(COL_PILL_BG),
+            );
+            nx += se_w + gap;
+
+            let (_, right_start) = self.nav_right_metrics(w);
+            let omni_pill = RECT {
+                left: nx,
+                top: btn_y,
+                right: right_start,
+                bottom: btn_y + btn_h,
+            };
+            let is_priv = self
+                .tabs
+                .get(self.active_tab)
+                .map(|t| t.is_private)
+                .unwrap_or(false);
+            let omni_border = if is_priv {
+                COL_ACCENT_DARK
+            } else {
+                COL_BORDER
+            };
+            draw_rounded_pill(mem_dc, omni_pill, COL_INPUT_BG, omni_border, self.scale(8));
+
+            // Security indicator icon inside left edge of address bar
+            let lock_r = RECT {
+                left: omni_pill.left + self.scale(4),
+                top: omni_pill.top,
+                right: omni_pill.left + self.scale(24),
+                bottom: omni_pill.bottom,
+            };
+            let (sec_glyph, sec_col) = if is_priv {
+                (RI_PRIVATE, rgb(168, 140, 255))
+            } else if cur_url.starts_with("https://") {
+                (RI_LOCK, rgb(64, 198, 134))
+            } else if cur_url.starts_with("http://") {
+                (RI_LOCK_UNLOCK, rgb(235, 178, 72))
+            } else {
+                (RI_SHIELD_CHECK, COL_TEXT_MUTED)
+            };
+            draw_text(
+                mem_dc,
+                sec_glyph,
+                lock_r,
+                self.font_icon_sm,
+                sec_col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let mut rx = omni_pill.right + gap;
+
+            // Reader Mode button
+            let reader_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(
+                mem_dc,
+                reader_r,
+                RI_BOOK_OPEN,
+                HitTarget::ReaderMode,
+                !cur_url.starts_with("lite://"),
+                Some(COL_PILL_BG),
+                None,
+            );
+            rx += btn_sq + gap;
+
+            // Dark Mode button
+            let domain = extract_domain(&cur_url);
+            let dark_on = self
+                .config
+                .borrow()
+                .is_dark_mode_enabled_for_domain(&domain);
+            let dark_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(
+                mem_dc,
+                dark_r,
+                if dark_on { RI_MOON } else { RI_SUN },
+                HitTarget::DarkMode,
+                true,
+                Some(if dark_on { COL_ACCENT_DARK } else { COL_PILL_BG }),
+                Some(if dark_on { COL_TEXT } else { rgb(235, 195, 92) }),
+            );
+            rx += btn_sq + gap;
+
+            // Adblock Shield button (reflects per-site + global state)
+            let ad_on = self
+                .config
+                .borrow()
+                .is_adblock_enabled_for_domain(&domain);
+            let ad_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(
+                mem_dc,
+                ad_r,
+                if ad_on { RI_SHIELD_CHECK } else { RI_SHIELD_OFF },
+                HitTarget::Adblock,
+                true,
+                Some(if ad_on { COL_ACCENT_ADBLOCK } else { COL_ACCENT_OFF }),
+                Some(if ad_on { COL_TEXT } else { COL_TEXT_MUTED }),
+            );
+            if ad_on && blocked_tab > 0 {
+                let badge_txt = if blocked_tab > 99 {
+                    "99".to_string()
+                } else {
+                    blocked_tab.to_string()
+                };
+                let badge_r = RECT {
+                    left: ad_r.right - self.scale(13),
+                    top: ad_r.top + self.scale(1),
+                    right: ad_r.right - self.scale(1),
+                    bottom: ad_r.top + self.scale(11),
+                };
+                draw_rounded_pill(mem_dc, badge_r, COL_TITLE_BG, COL_BORDER, self.scale(4));
+                draw_text(
+                    mem_dc,
+                    &badge_txt,
+                    badge_r,
+                    self.font_tiny,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            rx += btn_sq + gap;
+
+            // Bookmark star
+            let bookmarked = self.config.borrow().is_bookmarked(&cur_url);
+            let star_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(
+                mem_dc,
+                star_r,
+                if bookmarked { RI_STAR_FILL } else { RI_STAR_LINE },
+                HitTarget::BookmarkStar,
+                true,
+                None,
+                Some(if bookmarked { rgb(245, 200, 76) } else { COL_TEXT }),
+            );
+            rx += btn_sq + gap;
+
+            // Hamburger menu
+            let menu_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(mem_dc, menu_r, RI_MENU, HitTarget::Menu, true, None, None);
+
+            // 3. Optional Bookmarks Bar
+            let mut cur_y = nav_top + nav_h;
+            let bm_h = self.bookmarks_bar_height();
+            if bm_h > 0 {
+                fill_solid(
+                    mem_dc,
+                    RECT { left: 0, top: cur_y, right: w, bottom: cur_y + bm_h },
+                    COL_TAB_INACTIVE,
+                );
+                let mut bx = pad;
+                let bms: Vec<(String, String)> = self
+                    .config
+                    .borrow()
+                    .bookmarks
+                    .iter()
+                    .map(|b| (b.title.clone(), b.url.clone()))
+                    .collect();
+                for (i, (title, _)) in bms.iter().enumerate() {
+                    let item_w = self.scale(112);
+                    if bx + item_w > w - pad {
+                        break;
+                    }
+                    let br = RECT {
+                        left: bx,
+                        top: cur_y + self.scale(3),
+                        right: bx + item_w,
+                        bottom: cur_y + bm_h - self.scale(3),
+                    };
+                    let bg = if self.hover_target == HitTarget::BookmarkItem(i) {
+                        COL_TAB_HOVER
+                    } else {
+                        COL_TAB_INACTIVE
+                    };
+                    draw_rounded_pill(mem_dc, br, bg, bg, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        title,
+                        RECT {
+                            left: br.left + self.scale(6),
+                            top: br.top,
+                            right: br.right - self.scale(6),
+                            bottom: br.bottom,
+                        },
+                        self.font_small,
+                        COL_TEXT_MUTED,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BookmarkItem(i),
+                        rect: br,
+                    });
+                    bx += item_w + self.scale(4);
+                }
+                cur_y += bm_h;
+            }
+
+            // 4. Optional Find-in-Page Bar
+            let find_h = self.find_bar_height();
+            if find_h > 0 {
+                fill_solid(
+                    mem_dc,
+                    RECT { left: 0, top: cur_y, right: w, bottom: cur_y + find_h },
+                    COL_TAB_ACTIVE,
+                );
+                draw_text(
+                    mem_dc,
+                    "Find:",
+                    RECT {
+                        left: self.scale(10),
+                        top: cur_y,
+                        right: self.scale(52),
+                        bottom: cur_y + find_h,
+                    },
+                    self.font_small,
+                    COL_TEXT_MUTED,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let fy = cur_y + self.scale(4);
+                let fbh = find_h - self.scale(8);
+                let prev_r = RECT { left: self.scale(306), top: fy, right: self.scale(334), bottom: fy + fbh };
+                self.draw_icon_button(mem_dc, prev_r, RI_ARROW_UP, HitTarget::FindPrev, true, Some(COL_PILL_BG), None);
+                let next_r = RECT { left: self.scale(338), top: fy, right: self.scale(366), bottom: fy + fbh };
+                self.draw_icon_button(mem_dc, next_r, RI_ARROW_DOWN, HitTarget::FindNext, true, Some(COL_PILL_BG), None);
+                let close_r = RECT { left: self.scale(370), top: fy, right: self.scale(398), bottom: fy + fbh };
+                self.draw_icon_button(mem_dc, close_r, RI_CLOSE, HitTarget::FindClose, true, Some(COL_PILL_BG), None);
+                cur_y += find_h;
+            }
+
+            let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+            let old_pen = SelectObject(mem_dc, pen);
+            let _ = MoveToEx(mem_dc, 0, cur_y - 1, None);
+            let _ = LineTo(mem_dc, w, cur_y - 1);
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(pen);
+
+            let _ = BitBlt(hdc, 0, 0, w, chrome_h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(mem_bmp);
+            let _ = DeleteDC(mem_dc);
+
+            if h > chrome_h {
+                fill_solid(
+                    hdc,
+                    RECT { left: 0, top: chrome_h, right: w, bottom: h },
+                    COL_TITLE_BG,
+                );
+            }
+
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    unsafe fn draw_icon_button(
+        &mut self,
+        hdc: HDC,
+        rect: RECT,
+        glyph: &str,
+        target: HitTarget,
+        enabled: bool,
+        base_bg: Option<COLORREF>,
+        icon_color: Option<COLORREF>,
+    ) {
+        let hovered = self.hover_target == target && enabled;
+        let bg = if hovered {
+            if let Some(b) = base_bg {
+                brighten(b, 18)
+            } else {
+                COL_TAB_HOVER
+            }
+        } else {
+            base_bg.unwrap_or(COL_NAV_BG)
+        };
+        if hovered || base_bg.is_some() {
+            draw_rounded_pill(hdc, rect, bg, bg, self.scale(7));
+        }
+        let col = if enabled {
+            icon_color.unwrap_or(COL_TEXT)
+        } else {
+            rgb(86, 88, 104)
+        };
+        draw_text(
+            hdc,
+            glyph,
+            rect,
+            self.font_icon,
+            col,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        self.hit_rects.push(ButtonRect { target, rect });
+    }
+
+    unsafe fn draw_text_button(
+        &mut self,
+        hdc: HDC,
+        rect: RECT,
+        label: &str,
+        target: HitTarget,
+        enabled: bool,
+        base_bg: Option<COLORREF>,
+    ) {
+        let hovered = self.hover_target == target && enabled;
+        let bg = if hovered {
+            COL_TAB_HOVER
+        } else {
+            base_bg.unwrap_or(COL_NAV_BG)
+        };
+        if hovered || base_bg.is_some() {
+            draw_rounded_pill(hdc, rect, bg, bg, self.scale(7));
+        }
+        let col = if enabled { COL_TEXT } else { rgb(86, 88, 104) };
+        draw_text(
+            hdc,
+            label,
+            rect,
+            self.font_small,
+            col,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        self.hit_rects.push(ButtonRect { target, rect });
+    }
+}
+
+impl Drop for BrowserApp {
+    fn drop(&mut self) {
+        self.ram_stop.store(true, Ordering::Relaxed);
+        // Save session tabs for Lazy Session Restore + adblock stats
+        {
+            let mut cfg = self.config.borrow_mut();
+            cfg.adblock_total_blocked = self.adblock.borrow().total_blocked();
+            cfg.session_tabs = self
+                .tabs
+                .iter()
+                .filter(|t| !t.is_private && !t.url.is_empty())
+                .map(|t| SessionTab {
+                    title: t.title.clone(),
+                    url: t.url.clone(),
+                })
+                .collect();
+            cfg.session_active_tab = self.active_tab;
+            cfg.save();
+        }
+        for tab in &mut self.tabs {
+            if let Some(ctrl) = tab.controller.take() {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
+            tab.webview = None;
+        }
+        unsafe {
+            let _ = DestroyWindow(self.suggest_popup);
+            let _ = DestroyWindow(self.palette_popup);
+            let _ = DeleteObject(self.font_ui);
+            let _ = DeleteObject(self.font_small);
+            let _ = DeleteObject(self.font_bold);
+            let _ = DeleteObject(self.font_tiny);
+            let _ = DeleteObject(self.font_icon);
+            let _ = DeleteObject(self.font_icon_sm);
+            let _ = DeleteObject(self.brush_input_bg);
+            let _ = DeleteObject(self.brush_popup_bg);
+            if !self.font_mem_handle.is_invalid() {
+                let _ = RemoveFontMemResourceEx(self.font_mem_handle);
+            }
+        }
+    }
+}
+
+fn brighten(col: COLORREF, delta: u8) -> COLORREF {
+    let r = ((col.0 & 0xFF) as u8).saturating_add(delta);
+    let g = (((col.0 >> 8) & 0xFF) as u8).saturating_add(delta);
+    let b = (((col.0 >> 16) & 0xFF) as u8).saturating_add(delta);
+    rgb(r, g, b)
+}
+
+fn main() {
+    disable_eco_qos();
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class_name = w!("LiteBrowserRSWindowClass");
+
+        let app_icon = LoadIconW(hinstance, PCWSTR(1 as _)).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name,
+            hIcon: app_icon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let popup_wc = WNDCLASSW {
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: w!("LiteBrowserPopupClass"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&popup_wc);
+
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("LiteBrowser RS"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            820,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .expect("Failed to create main window");
+
+        // Explicitly set both 32x32 (Alt+Tab/Taskbar) and 16x16 (Task Manager) icons
+        if let Ok(big_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) {
+            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_ico.0 as isize));
+        }
+        if let Ok(sm_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) {
+            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(sm_ico.0 as isize));
+        }
+
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 1,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        CoUninitialize();
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+    match msg {
+        WM_ERASEBKGND => {
+            let hdc = HDC(wparam.0 as _);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            fill_solid(hdc, rc, COL_TAB_ACTIVE);
+            LRESULT(1)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_INPUT_BG);
+            LRESULT(app.brush_input_bg.0 as isize)
+        }
+        WM_CTLCOLORLISTBOX => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_TAB_ACTIVE);
+            LRESULT(app.brush_popup_bg.0 as isize)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_SUGGEST_LIST && (code == LBN_SELCHANGE || code == LBN_DBLCLK) {
+                app.execute_suggest_selection();
+            } else if id == ID_PALETTE_EDIT && code == EN_CHANGE {
+                let q = get_window_text(app.palette_edit);
+                app.refresh_palette_results(&q);
+            } else if id == ID_PALETTE_LIST && code == LBN_DBLCLK {
+                app.execute_palette_selection();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let app = BrowserApp::new(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
+        let _ = SetTimer(hwnd, TIMER_TAB_SLEEP, 15000, None);
+        return LRESULT(0);
+    }
+
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+        let border = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+        if IsZoomed(hwnd).as_bool() {
+            params.rgrc[0].left += border;
+            params.rgrc[0].top += border;
+            params.rgrc[0].right -= border;
+            params.rgrc[0].bottom -= border;
+        } else {
+            params.rgrc[0].left += border;
+            params.rgrc[0].right -= border;
+            params.rgrc[0].bottom -= border;
+        }
+        return LRESULT(0);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            LRESULT(app.nc_hittest(x, y))
+        }
+        WM_MOVE => {
+            app.notify_webview_moved();
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            app.hide_popups();
+            app.update_layout();
+            app.repaint();
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            app.paint();
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_INPUT_BG);
+            LRESULT(app.brush_input_bg.0 as isize)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_OMNIBOX {
+                if code == EN_CHANGE {
+                    app.update_omnibox_suggestions();
+                } else if code == EN_KILLFOCUS {
+                    let _ = ShowWindow(app.suggest_popup, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (hit, _) = app.hit_test(x, y);
+            if hit != app.hover_target {
+                app.hover_target = hit;
+                app.repaint();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.on_left_click(x, y);
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.on_middle_click(x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.on_right_click(x, y);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_TAB_SLEEP {
+                app.check_auto_sleep();
+            }
+            LRESULT(0)
+        }
+        WM_APP_RAM_UPDATED => {
+            if let Ok(g) = app.ram_shared.lock() {
+                app.ram_stats = *g;
+            }
+            app.enforce_ram_ceiling();
+            app.repaint();
+            LRESULT(0)
+        }
+        WM_APP_ENV_READY => {
+            if app.tabs.is_empty() {
+                app.restore_lazy_session_or_home();
+            }
+            LRESULT(0)
+        }
+        WM_APP_TAB_UPDATED | WM_APP_NEW_TAB_URL => {
+            app.process_webview_events();
+            LRESULT(0)
+        }
+        WM_APP_SHORTCUT => {
+            app.handle_shortcut(wparam.0);
+            LRESULT(0)
+        }
+        WM_APP_OMNIBOX_ENTER => {
+            if !app.execute_suggest_selection() {
+                let text = get_window_text(app.omnibox);
+                app.navigate_active(&text);
+            }
+            LRESULT(0)
+        }
+        WM_APP_OMNIBOX_NAV_LIST => {
+            step_listbox(app.suggest_list, wparam.0 as isize);
+            LRESULT(0)
+        }
+        WM_APP_OMNIBOX_ESC => {
+            let _ = ShowWindow(app.suggest_popup, SW_HIDE);
+            app.focus_active_webview();
+            LRESULT(0)
+        }
+        WM_APP_PALETTE_ENTER => {
+            app.execute_palette_selection();
+            LRESULT(0)
+        }
+        WM_APP_PALETTE_ESC => {
+            app.hide_popups();
+            app.focus_active_webview();
+            LRESULT(0)
+        }
+        WM_APP_PALETTE_NAV_LIST => {
+            step_listbox(app.palette_list, wparam.0 as isize);
+            LRESULT(0)
+        }
+        WM_APP_FIND_ENTER => {
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            app.trigger_find(shift);
+            LRESULT(0)
+        }
+        WM_APP_FIND_ESC => {
+            app.toggle_find_bar(false);
+            LRESULT(0)
+        }
+        WM_APP_ADBLOCK_UPDATED => {
+            if wparam.0 == 1 {
+                let count = lparam.0 as usize;
+                let rules = {
+                    let mut ab = app.adblock.borrow_mut();
+                    ab.reload_from_disk();
+                    ab.loaded_rule_count()
+                };
+                app.set_toast(format!("{} lists ({}k rules)", count, rules / 1000));
+                if let Some(idx) = app.tabs.iter().position(|t| t.url == "lite://settings") {
+                    app.refresh_internal_tab(idx);
+                }
+            } else {
+                app.set_toast("Filter update failed");
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            match (ctrl, shift, wparam.0 as u32) {
+                (true, false, 0x54) => app.handle_shortcut(SHORTCUT_NEW_TAB),
+                (true, true, 0x4E) => app.handle_shortcut(SHORTCUT_NEW_PRIVATE_TAB),
+                (true, false, 0x57) => app.handle_shortcut(SHORTCUT_CLOSE_TAB),
+                (true, false, 0x4C) => app.handle_shortcut(SHORTCUT_FOCUS_OMNIBOX),
+                (true, true, 0x54) => app.handle_shortcut(SHORTCUT_REOPEN_TAB),
+                (true, false, 0x4B) | (true, true, 0x50) => {
+                    app.handle_shortcut(SHORTCUT_COMMAND_PALETTE)
+                }
+                (true, false, k) if k == VK_TAB.0 as u32 => app.handle_shortcut(SHORTCUT_NEXT_TAB),
+                (true, true, k) if k == VK_TAB.0 as u32 => app.handle_shortcut(SHORTCUT_PREV_TAB),
+                (true, false, 0x46) => app.handle_shortcut(SHORTCUT_FIND),
+                (false, false, k) if k == VK_F5.0 as u32 => app.handle_shortcut(SHORTCUT_RELOAD),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn step_listbox(lb: HWND, dir: isize) {
+    let count = SendMessageW(lb, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
+    if count <= 0 {
+        return;
+    }
+    let cur = SendMessageW(lb, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+    let next = if cur < 0 {
+        if dir > 0 { 0 } else { count - 1 }
+    } else {
+        (cur + dir).clamp(0, count - 1)
+    };
+    SendMessageW(lb, LB_SETCURSEL, WPARAM(next as usize), LPARAM(0));
+}
+
+/// Clean Ctrl+Backspace word deletion for Win32 EDIT controls (eliminates the `▯` 0x7F box!).
+unsafe fn delete_prev_word(hwnd: HWND) {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    SendMessageW(
+        hwnd,
+        EM_GETSEL,
+        WPARAM(&mut start as *mut u32 as usize),
+        LPARAM(&mut end as *mut u32 as isize),
+    );
+    if start != end {
+        let empty = w!("");
+        SendMessageW(hwnd, EM_REPLACESEL, WPARAM(1), LPARAM(empty.as_ptr() as isize));
+        return;
+    }
+    if start == 0 {
+        return;
+    }
+    let text = get_window_text(hwnd);
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = (start as usize).min(chars.len());
+    while pos > 0 && !chars[pos - 1].is_alphanumeric() {
+        pos -= 1;
+    }
+    while pos > 0 && chars[pos - 1].is_alphanumeric() {
+        pos -= 1;
+    }
+    SendMessageW(hwnd, EM_SETSEL, WPARAM(pos), LPARAM(start as isize));
+    let empty = w!("");
+    SendMessageW(hwnd, EM_REPLACESEL, WPARAM(1), LPARAM(empty.as_ptr() as isize));
+}
+
+fn is_allowed_edit_control_char(ch: usize) -> bool {
+    matches!(ch, 0x08 | 0x03 | 0x16 | 0x18 | 0x1A)
+}
+
+unsafe extern "system" fn omnibox_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as _);
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if ctrl && vk == VK_BACK.0 {
+                delete_prev_word(hwnd);
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_ENTER, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_ESC, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_DOWN.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_NAV_LIST, WPARAM(1), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_UP.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_NAV_LIST, WPARAM((-1isize) as usize), LPARAM(0));
+                return LRESULT(0);
+            }
+            if ctrl && vk == 0x41 {
+                SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
+                return LRESULT(0);
+            }
+            if ctrl && vk == 0x4B {
+                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(SHORTCUT_COMMAND_PALETTE), LPARAM(0));
+                return LRESULT(0);
+            }
+            if ctrl && vk == 0x54 {
+                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(SHORTCUT_NEW_TAB), LPARAM(0));
+                return LRESULT(0);
+            }
+            if ctrl && vk == 0x57 {
+                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(SHORTCUT_CLOSE_TAB), LPARAM(0));
+                return LRESULT(0);
+            }
+            if ctrl && vk == 0x4C {
+                SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            // Swallow 0x7F (Ctrl+Backspace DEL tofu box) and non-editing control chars
+            if wparam.0 == 0x7F || (wparam.0 < 0x20 && !is_allowed_edit_control_char(wparam.0)) {
+                return LRESULT(0);
+            }
+        }
+        WM_SYSCHAR => return LRESULT(0),
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn palette_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as _);
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if ctrl && vk == VK_BACK.0 {
+                delete_prev_word(hwnd);
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                let _ = PostMessageW(parent, WM_APP_PALETTE_ENTER, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(parent, WM_APP_PALETTE_ESC, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_DOWN.0 {
+                let _ = PostMessageW(parent, WM_APP_PALETTE_NAV_LIST, WPARAM(1), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_UP.0 {
+                let _ = PostMessageW(parent, WM_APP_PALETTE_NAV_LIST, WPARAM((-1isize) as usize), LPARAM(0));
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            if wparam.0 == 0x7F || (wparam.0 < 0x20 && !is_allowed_edit_control_char(wparam.0)) {
+                return LRESULT(0);
+            }
+        }
+        WM_SYSCHAR => return LRESULT(0),
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn find_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as _);
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if ctrl && vk == VK_BACK.0 {
+                delete_prev_word(hwnd);
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                let _ = PostMessageW(parent, WM_APP_FIND_ENTER, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(parent, WM_APP_FIND_ESC, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            if wparam.0 == 0x7F || (wparam.0 < 0x20 && !is_allowed_edit_control_char(wparam.0)) {
+                return LRESULT(0);
+            }
+        }
+        WM_SYSCHAR => return LRESULT(0),
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn create_font(dpi: u32, px: i32, weight: i32, face: PCWSTR) -> HFONT {
+    let height = -((px * dpi as i32) / 96);
+    CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+        face,
+    )
+}
+
+unsafe fn fill_solid(hdc: HDC, rect: RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    FillRect(hdc, &rect, brush);
+    let _ = DeleteObject(brush);
+}
+
+unsafe fn draw_rounded_pill(hdc: HDC, rect: RECT, fill: COLORREF, border: COLORREF, radius: i32) {
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    let _ = DeleteObject(brush);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_text(
+    hdc: HDC,
+    text: &str,
+    mut rect: RECT,
+    font: HFONT,
+    color: COLORREF,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let old_f = SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let _ = DrawTextW(hdc, &mut wide, &mut rect, flags);
+    SelectObject(hdc, old_f);
+}
+
+fn get_window_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let written = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..written as usize])
+    }
+}
+
+fn register_windows_default_browser() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe_path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        r#"$e='{exe}'; $id='LiteBrowserRS'; $p='LiteBrowserRSHTML';
+$c="HKCU:\Software\Clients\StartMenuInternet\$id"; $cap="$c\Capabilities"; $pr="HKCU:\Software\Classes\$p";
+New-Item -Path "$c\DefaultIcon","$c\shell\open\command","$cap\URLAssociations","$cap\FileAssociations","$cap\Startmenu","$pr\DefaultIcon","$pr\shell\open\command","HKCU:\Software\RegisteredApplications" -Force | Out-Null;
+Set-ItemProperty $c '(Default)' 'LiteBrowser RS';
+Set-ItemProperty "$c\DefaultIcon" '(Default)' "$e,0";
+Set-ItemProperty "$c\shell\open\command" '(Default)' "`"$e`" `"%1`"";
+Set-ItemProperty $cap 'ApplicationName' 'LiteBrowser RS';
+Set-ItemProperty $cap 'ApplicationDescription' 'Ultra-low-RAM native Rust + WebView2 browser';
+Set-ItemProperty $cap 'ApplicationIcon' "$e,0";
+Set-ItemProperty "$cap\Startmenu" 'StartMenuInternet' $id;
+Set-ItemProperty "$cap\URLAssociations" 'http' $p;
+Set-ItemProperty "$cap\URLAssociations" 'https' $p;
+foreach($x in '.htm','.html','.shtml','.xhtml','.webp','.svg','.pdf'){{ Set-ItemProperty "$cap\FileAssociations" $x $p }};
+Set-ItemProperty $pr '(Default)' 'LiteBrowser RS HTML Document';
+Set-ItemProperty "$pr\DefaultIcon" '(Default)' "$e,0";
+Set-ItemProperty "$pr\shell\open\command" '(Default)' "`"$e`" `"%1`"";
+Set-ItemProperty 'HKCU:\Software\RegisteredApplications' $id "Software\Clients\StartMenuInternet\$id\Capabilities";
+Start-Process 'ms-settings:defaultapps'"#
+    );
+    let _ = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .spawn();
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...", prefix)
+    } else {
+        prefix
+    }
+}

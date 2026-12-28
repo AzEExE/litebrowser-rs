@@ -1,0 +1,51 @@
+# LiteBrowser RS
+
+An ultra-low-RAM native Windows 11 browser written in **Rust**, wrapping Windows 11's built-in **WebView2** runtime with **`adblock-rust`** compiled directly into a single ~4.8 MB executable.
+
+## Highlights
+
+- **Ultra-Low RAM Architecture:** Native Win32/GDI dark UI (~4 MB shell private RAM) with zero Electron/CEF runtime bloat.
+- **Built-in `adblock-rust` (Network + Cosmetic):** Auto-downloads 7 filter lists (EasyList, EasyPrivacy, uBlock Filters, uBlock Privacy, Peter Lowe, URLHaus Malware, Phishing Army) with a **per-site toggle** (left-click Shield) that unhooks `WebResourceRequested` on whitelisted sites for zero IPC overhead.
+- **Smart Dark Mode Overrider:** Forces native `prefers-color-scheme: dark` and selectively inverts light-only pages while preserving images, videos, canvases, and SVGs — with a per-site Moon/Sun toggle.
+- **Two-Stage Tab Sleeping & Low-RAM Ceiling:** Soft Sleep (`TrySuspend`) preserves page state; Hard Discard destroys background WebView2 instances (~0 MB per tab). Includes Lazy Session Restore and Task-Manager-accurate Private Working Set RAM monitor.
+- **Zero-RAM Auto Picture-in-Picture:** Automatically pops playing videos into Chromium's native GPU PiP window when switching tabs and docks them back on return.
+- **Full Media & DRM Compatibility:** Supports Widevine & PlayReady DRM alongside modern SPAs at native Edge/Chromium speed.
+- **Privacy & Security Suite:**
+  - Windows DPAPI-encrypted password vault (`vault.bin`) with HTTPS-only autofill
+  - Multi-browser data importer (Chrome, Edge, Brave, Firefox, Opera, Vivaldi) + Netscape `cookies.txt` importer
+  - HTTPS-Only mode, URL tracking parameter stripper, malware/phishing block page, WebRTC IP-leak protection, `<a ping>` blocking, dangerous download guard, native per-site permission prompts, and zero-trace Private Tabs (`Ctrl+Shift+N`)
+- **Modern Native UX:** Borderless Windows 11 custom title bar, Remix Icon 4.6.0 UI, custom dark popup menus, native omnibox autocomplete with `!bang` shortcuts, Command Palette (`Ctrl+K`), Reader Mode (`Ctrl+Alt+R`), per-tab audio/mute indicator, and Windows Default Browser registration.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+T` / `Ctrl+Shift+N` | New Tab / New Private Tab |
+| `Ctrl+W` / `Ctrl+Shift+T` | Close Tab / Reopen Closed Tab |
+| `Ctrl+L` | Focus Address Bar |
+| `Ctrl+K` / `Ctrl+Shift+P` | Command Palette |
+| `Ctrl+Alt+R` | Toggle Reader Mode |
+| `Ctrl+F` | Find in Page |
+| `Ctrl+Shift+B` | Toggle Bookmarks Bar |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom In / Out / Reset |
+
+## Building from Source (Windows 11)
+
+**Prerequisites:** Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools (with Windows SDK for `rc.exe`), and Windows 11's built-in Evergreen WebView2 Runtime.
+
+```powershell
+.\build.ps1
+```
+
+Or directly from a Visual Studio Developer Command Prompt:
+
+```cmd
+cargo build --release --locked
+```
+
+The self-contained binary is output to `target\release\litebrowser-rs.exe`.
+
+## Setting as Windows Default Browser
+
+Run `.\register-default-browser.ps1` (or click **Register as Default Browser** inside `lite://settings`).
