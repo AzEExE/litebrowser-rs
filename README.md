@@ -5,7 +5,7 @@
 <h1 align="center">LiteBrowser RS</h1>
 
 <p align="center">
-  An ultra-low-RAM native Windows 11 browser written in <strong>Rust</strong>, wrapping Windows 11's built-in <strong>WebView2</strong> runtime with <strong><code>adblock-rust</code></strong> compiled directly into a single ~4.8 MB executable.
+  A low-RAM native Windows 11 browser written in <strong>Rust</strong>, wrapping Windows 11's built-in <strong>WebView2</strong> runtime with <strong><code>adblock-rust</code></strong> compiled directly into a single ~4.8 MB executable.
 </p>
 
 > [!IMPORTANT]
@@ -15,7 +15,7 @@
 
 ## Highlights
 
-- **Ultra-Low RAM Architecture:** Native Win32/GDI dark UI (~4 MB shell private RAM) with zero Electron/CEF runtime bloat.
+- **Low-RAM Architecture:** Native Win32/GDI dark UI (~4 MB shell private RAM) with zero Electron/CEF runtime bloat.
 - **Built-in `adblock-rust` (Network + Cosmetic):** Auto-downloads 7 filter lists (EasyList, EasyPrivacy, uBlock Filters, uBlock Privacy, Peter Lowe, URLHaus Malware, Phishing Army) with a **per-site toggle** (left-click Shield) that unhooks `WebResourceRequested` on whitelisted sites for zero IPC overhead.
 - **Smart Dark Mode Overrider:** Forces native `prefers-color-scheme: dark` and selectively inverts light-only pages while preserving images, videos, canvases, and SVGs — with a per-site Moon/Sun toggle.
 - **Two-Stage Tab Sleeping & Low-RAM Ceiling:** Soft Sleep (`TrySuspend`) preserves page state; Hard Discard destroys background WebView2 instances (~0 MB per tab). Includes Lazy Session Restore and Task-Manager-accurate Private Working Set RAM monitor.
