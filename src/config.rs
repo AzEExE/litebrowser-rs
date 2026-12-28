@@ -144,6 +144,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_pip_on_tab_switch: bool,
     #[serde(default)]
+    pub vertical_tabs: bool,
+    #[serde(default)]
     pub last_anim_boot_time: u64,
     #[serde(default)]
     pub window_maximized: bool,
@@ -259,6 +261,7 @@ impl Default for AppConfig {
             malware_protection: true,
             strip_tracking_params: true,
             auto_pip_on_tab_switch: true,
+            vertical_tabs: false,
             last_anim_boot_time: 0,
             window_maximized: false,
             window_x: default_win_pos(),
