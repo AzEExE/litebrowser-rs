@@ -4097,7 +4097,7 @@ Set-ItemProperty $c '(Default)' 'LiteBrowser RS';
 Set-ItemProperty "$c\DefaultIcon" '(Default)' "$e,0";
 Set-ItemProperty "$c\shell\open\command" '(Default)' "`"$e`" `"%1`"";
 Set-ItemProperty $cap 'ApplicationName' 'LiteBrowser RS';
-Set-ItemProperty $cap 'ApplicationDescription' 'Ultra-low-RAM native Rust + WebView2 browser';
+Set-ItemProperty $cap 'ApplicationDescription' 'Low-RAM native Rust + WebView2 browser';
 Set-ItemProperty $cap 'ApplicationIcon' "$e,0";
 Set-ItemProperty "$cap\Startmenu" 'StartMenuInternet' $id;
 Set-ItemProperty "$cap\URLAssociations" 'http' $p;
