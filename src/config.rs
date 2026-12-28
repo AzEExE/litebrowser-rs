@@ -3,6 +3,21 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
+}
+
+/// Returns the approximate Unix timestamp (seconds) when Windows last booted.
+pub fn os_boot_time_secs() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let uptime = unsafe { GetTickCount64() } / 1000;
+    now.saturating_sub(uptime)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SearchEngine {
     pub name: String,
@@ -130,7 +145,31 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_pip_on_tab_switch: bool,
     #[serde(default)]
+    pub last_anim_boot_time: u64,
+    #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default = "default_win_pos")]
+    pub window_x: i32,
+    #[serde(default = "default_win_pos")]
+    pub window_y: i32,
+    #[serde(default = "default_win_w")]
+    pub window_w: i32,
+    #[serde(default = "default_win_h")]
+    pub window_h: i32,
+    #[serde(default)]
     pub site_permissions: HashMap<String, bool>,
+}
+
+fn default_win_pos() -> i32 {
+    i32::MIN
+}
+
+fn default_win_w() -> i32 {
+    1280
+}
+
+fn default_win_h() -> i32 {
+    820
 }
 
 fn default_ram_ceiling() -> u64 {
@@ -220,6 +259,12 @@ impl Default for AppConfig {
             malware_protection: true,
             strip_tracking_params: true,
             auto_pip_on_tab_switch: true,
+            last_anim_boot_time: 0,
+            window_maximized: false,
+            window_x: default_win_pos(),
+            window_y: default_win_pos(),
+            window_w: default_win_w(),
+            window_h: default_win_h(),
             site_permissions: HashMap::new(),
         }
     }
@@ -274,6 +319,19 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
+        }
+    }
+
+    /// Returns true once per Windows boot (or on fresh install), then records the
+    /// current OS boot timestamp so subsequent launches in the same session stay instant.
+    pub fn consume_startup_animation(&mut self) -> bool {
+        let boot = os_boot_time_secs();
+        if self.last_anim_boot_time == 0 || boot.abs_diff(self.last_anim_boot_time) > 120 {
+            self.last_anim_boot_time = boot;
+            self.save();
+            true
+        } else {
+            false
         }
     }
 
