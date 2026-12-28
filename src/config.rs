@@ -45,6 +45,18 @@ pub struct SessionTab {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: u64,
+    pub filename: String,
+    pub path: String,
+    pub url: String,
+    pub total_bytes: u64,
+    pub received_bytes: u64,
+    pub state: String, // "downloading" | "completed" | "interrupted"
+    pub timestamp: u64,
+}
+
 fn default_home_url() -> String {
     "lite://newtab".to_string()
 }
@@ -106,6 +118,8 @@ pub struct AppConfig {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
     pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadRecord>,
     #[serde(default = "default_top_sites")]
     pub top_sites: Vec<TopSite>,
     /// Legacy field only used to migrate plaintext passwords into DPAPI `vault.bin` on first load.
@@ -233,6 +247,7 @@ impl Default for AppConfig {
                 },
             ],
             history: Vec::new(),
+            downloads: Vec::new(),
             top_sites: default_top_sites(),
             saved_passwords: Vec::new(),
             restore_session: true,
