@@ -27,7 +27,8 @@ use crate::webview::{
     sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute, try_enter_pip_on_leave,
     try_exit_pip_on_focus, EventQueue, WebViewEvent,
     SHORTCUT_BACK, SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_FIND,
-    SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_NEW_PRIVATE_TAB, SHORTCUT_NEW_TAB,
+    SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
+    SHORTCUT_NEW_TAB,
     SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
     SHORTCUT_REOPEN_TAB, SHORTCUT_TOGGLE_BOOKMARKS, SHORTCUT_ZOOM_IN, SHORTCUT_ZOOM_OUT,
     SHORTCUT_ZOOM_RESET, WM_APP_ADBLOCK_UPDATED, WM_APP_ENV_READY, WM_APP_NEW_TAB_URL,
@@ -155,6 +156,7 @@ const CMD_UPDATE_ADBLOCK: u32 = 1008;
 const CMD_TOGGLE_ADBLOCK: u32 = 1009;
 const CMD_TOGGLE_ADBLOCK_SITE: u32 = 1025;
 const CMD_TOGGLE_AUTO_PIP: u32 = 1026;
+const CMD_HISTORY_TAB: u32 = 1027;
 const CMD_ZOOM_IN: u32 = 1010;
 const CMD_ZOOM_OUT: u32 = 1011;
 const CMD_ZOOM_RESET: u32 = 1012;
@@ -697,6 +699,7 @@ impl BrowserApp {
             ("Action: Soft-Sleep Background Tabs", CMD_SLEEP_BG),
             ("Action: Toggle Low-RAM Mode", CMD_LOW_RAM_MODE),
             ("Action: Toggle Reader Mode", CMD_READER_MODE),
+            ("Action: Open History (Ctrl+H)", CMD_HISTORY_TAB),
             ("Action: Open Settings / Import / Cookies", CMD_SETTINGS),
             ("Action: Update Adblock Filter Lists", CMD_UPDATE_ADBLOCK),
             ("Action: Open Downloads", CMD_DOWNLOADS),
@@ -894,6 +897,15 @@ impl BrowserApp {
         self.open_new_tab(Some("lite://settings".to_string()), false);
     }
 
+    fn open_history_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://history") {
+            self.switch_to_tab(idx);
+            self.refresh_internal_tab(idx);
+            return;
+        }
+        self.open_new_tab(Some("lite://history".to_string()), false);
+    }
+
     fn refresh_internal_tab(&self, idx: usize) {
         if let Some(tab) = self.tabs.get(idx) {
             if tab.url.starts_with("lite://") {
@@ -981,6 +993,8 @@ impl BrowserApp {
         tab.is_private = is_private;
         if target_url == "lite://settings" {
             tab.title = "Settings".to_string();
+        } else if target_url == "lite://history" {
+            tab.title = "History".to_string();
         } else if target_url == "lite://newtab" {
             tab.title = if is_private {
                 "Private Tab".to_string()
@@ -1272,6 +1286,8 @@ impl BrowserApp {
             tab.url = url.clone();
             if url == "lite://settings" {
                 tab.title = "Settings".to_string();
+            } else if url == "lite://history" {
+                tab.title = "History".to_string();
             } else if url == "lite://newtab" {
                 tab.title = "New Tab".to_string();
             }
@@ -1564,6 +1580,23 @@ impl BrowserApp {
                     self.navigate_active(target);
                 }
             }
+            "open_new_tab" => {
+                if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+                    self.open_new_tab(Some(url.to_string()), false);
+                }
+            }
+            "delete_history_entry" => {
+                if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.history.retain(|h| h.url != url);
+                        cfg.save();
+                    }
+                    if let Some(idx) = tab_idx {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
+            }
             "pin_site" => {
                 let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
                 let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -1739,6 +1772,9 @@ impl BrowserApp {
                     let mut cfg = self.config.borrow_mut();
                     cfg.history.clear();
                     cfg.save();
+                }
+                if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://history") {
+                    self.refresh_internal_tab(idx);
                 }
                 self.set_toast("History cleared");
             }
@@ -2116,6 +2152,7 @@ impl BrowserApp {
             }
             SHORTCUT_RELOAD => self.reload_or_stop(),
             SHORTCUT_FIND => self.toggle_find_bar(!self.find_visible),
+            SHORTCUT_HISTORY => self.open_history_tab(),
             SHORTCUT_ZOOM_IN => self.adjust_zoom(Some(0.1)),
             SHORTCUT_ZOOM_OUT => self.adjust_zoom(Some(-0.1)),
             SHORTCUT_ZOOM_RESET => self.adjust_zoom(None),
@@ -2221,6 +2258,7 @@ impl BrowserApp {
             CMD_ZOOM_OUT => self.adjust_zoom(Some(-0.1)),
             CMD_ZOOM_RESET => self.adjust_zoom(None),
             CMD_SETTINGS => self.open_settings_tab(),
+            CMD_HISTORY_TAB => self.open_history_tab(),
             x if x >= CMD_HISTORY_BASE => {
                 let idx = (x - CMD_HISTORY_BASE) as usize;
                 let url = self.config.borrow().history.get(idx).map(|h| h.url.clone());
@@ -2440,6 +2478,7 @@ impl BrowserApp {
                 show_bm,
             ),
             DarkMenuEntry::submenu(RI_STAR_FILL, "Bookmarks", bm_entries),
+            DarkMenuEntry::item(CMD_HISTORY_TAB, RI_REFRESH, "History", "Ctrl+H"),
             DarkMenuEntry::submenu(RI_REFRESH, "Recent History", hist_entries),
             DarkMenuEntry::item(CMD_DOWNLOADS, RI_ARROW_DOWN, "Downloads", ""),
             DarkMenuEntry::Separator,
@@ -3762,6 +3801,7 @@ unsafe extern "system" fn wnd_proc(
                 (true, false, k) if k == VK_TAB.0 as u32 => app.handle_shortcut(SHORTCUT_NEXT_TAB),
                 (true, true, k) if k == VK_TAB.0 as u32 => app.handle_shortcut(SHORTCUT_PREV_TAB),
                 (true, false, 0x46) => app.handle_shortcut(SHORTCUT_FIND),
+                (true, false, 0x48) => app.handle_shortcut(SHORTCUT_HISTORY),
                 (false, false, k) if k == VK_F5.0 as u32 => app.handle_shortcut(SHORTCUT_RELOAD),
                 _ => {}
             }
