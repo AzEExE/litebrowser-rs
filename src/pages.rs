@@ -10,8 +10,9 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-pub fn render_newtab_html(cfg: &AppConfig, total_blocked: u64) -> String {
+pub fn render_newtab_html(cfg: &AppConfig, total_blocked: u64, animate_logo: bool) -> String {
     let engine_name = escape_html(&cfg.current_search_engine().name);
+    let logo_class = if animate_logo { "logo-wrap boot-anim" } else { "logo-wrap" };
     let mut cards = String::new();
 
     for site in cfg.top_sites.iter().take(12) {
@@ -63,6 +64,44 @@ pub fn render_newtab_html(cfg: &AppConfig, total_blocked: u64) -> String {
     padding: 32px 24px;
   }}
   .wrap {{ width: 100%; max-width: 720px; }}
+  .logo-wrap {{
+    display: flex;
+    justify-content: center;
+    margin-bottom: 24px;
+  }}
+  .logo-svg {{
+    width: 76px;
+    height: 76px;
+    overflow: visible;
+    filter: drop-shadow(0 8px 22px rgba(0,0,0,0.45));
+  }}
+  .logo-wrap.boot-anim .logo-tile {{
+    transform-origin: 50px 50px;
+    animation: tileShake 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }}
+  .logo-wrap.boot-anim .logo-dot {{
+    transform-origin: 60px 40px;
+    animation: dotOrbitPark 1.15s cubic-bezier(0.25, 0.9, 0.3, 1) forwards;
+  }}
+  @keyframes dotOrbitPark {{
+    0%   {{ transform: translate(-52px, 34px) scale(0.75); opacity: 0; }}
+    12%  {{ transform: translate(-54px, 12px) scale(0.95); opacity: 1; }}
+    28%  {{ transform: translate(-44px, -36px) scale(1.0); }}
+    46%  {{ transform: translate(6px, -46px) scale(1.04); }}
+    62%  {{ transform: translate(34px, -16px) scale(1.02); }}
+    74%  {{ transform: translate(-2px, 2px) scale(0.94); }}
+    82%  {{ transform: translate(1.5px, -1px) scale(1.03); }}
+    90%  {{ transform: translate(-0.6px, 0.4px) scale(0.99); }}
+    100% {{ transform: translate(0px, 0px) scale(1); opacity: 1; }}
+  }}
+  @keyframes tileShake {{
+    0%, 71% {{ transform: rotate(0deg) scale(1); }}
+    75%     {{ transform: rotate(-4.2deg) scale(1.04); }}
+    80%     {{ transform: rotate(3.2deg) scale(0.985); }}
+    85%     {{ transform: rotate(-1.8deg) scale(1.01); }}
+    91%     {{ transform: rotate(0.9deg) scale(1); }}
+    100%    {{ transform: rotate(0deg) scale(1); }}
+  }}
   .search-form {{
     display: flex;
     background: #181922;
@@ -198,6 +237,15 @@ pub fn render_newtab_html(cfg: &AppConfig, total_blocked: u64) -> String {
 </head>
 <body>
   <div class="wrap">
+    <div class="{logo_class}">
+      <svg class="logo-svg" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" aria-label="LiteBrowser RS">
+        <g class="logo-tile">
+          <rect x="4" y="4" width="92" height="92" rx="24" fill="#f4f3ee" stroke="#dcdad0" stroke-width="1.5" />
+          <path d="M 31 28 V 68 Q 31 73 36 73 H 71" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
+          <circle class="logo-dot" cx="60" cy="40" r="15" fill="#fa4616" />
+        </g>
+      </svg>
+    </div>
     <form class="search-form" onsubmit="event.preventDefault(); doSearch();">
       <input id="q" type="text" placeholder="Search with {engine_name} or enter URL..." autofocus />
       <button type="submit">Go</button>
