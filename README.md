@@ -53,11 +53,6 @@ The self-contained binary is output to `target\release\litebrowser-rs.exe`.
 
 Run `.\register-default-browser.ps1` (or click **Register as Default Browser** inside `lite://settings`).
 
-## Contributors
-
-- **[@AzEExE](https://github.com/AzEExE)** — Creator & Maintainer
-- **[@google-antigravity](https://github.com/google-antigravity)** — AI Pair Programmer (Google Antigravity)
-
 ## License
 
 This project is licensed under the [LiteBrowser RS Source-Available License (No AI Training)](LICENSE). Using this repository, its source code, assets, or documentation for AI or machine learning training is strictly prohibited without prior written consent.
