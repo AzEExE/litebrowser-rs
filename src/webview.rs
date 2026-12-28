@@ -322,13 +322,20 @@ pub fn create_tab_webview(
                                 .borrow_mut()
                                 .should_block(&uri, &source_url, req_type);
                         if blocked {
-                            if let Ok(resp) = env_net.CreateWebResourceResponse(
-                                None,
-                                403,
-                                w!("Blocked"),
-                                w!("Content-Type: text/plain"),
-                            ) {
-                                let _ = args.SetResponse(&resp);
+                            // Rewrite to port 1 (Chromium's hardcoded kRestrictedPorts -> instant
+                            // synchronous ERR_UNSAFE_PORT with 0 DNS / 0 sockets). Unlike HTTP 403
+                            // (which still resolves `fetch(..., { mode: 'no-cors' })`), a real
+                            // network error rejects no-cors fetches and fires script/img onerror,
+                            // matching uBlock Origin / ERR_BLOCKED_BY_CLIENT behavior.
+                            if req.SetUri(w!("http://0.0.0.0:1/")).is_err() {
+                                if let Ok(resp) = env_net.CreateWebResourceResponse(
+                                    None,
+                                    403,
+                                    w!("Blocked"),
+                                    w!("Content-Type: text/plain"),
+                                ) {
+                                    let _ = args.SetResponse(&resp);
+                                }
                             }
                             events_net
                                 .borrow_mut()
