@@ -11,7 +11,7 @@
 > [!IMPORTANT]
 > **Note from the author**
 >
-> Hello, hope you guys have really wonderful day, just FYI this project built for my own personal use, browsing daily and etc. Main reason of this thing's existence solely based on me not finding any decent browser under 1 GB usage of ram in windows 11. If you somehow saw this and wanna use it, sure go ahead, since I have no idea what me and ai is doing, I wouldn't rely on this completely for serious banking or really important personal vault. But if you do have suggestion, I am open to it.
+> Hello, hope you guys have really wonderfull day, just FYI this project built for my own personal use, browsing daily and etc. Main reason of this thing's existence solely based on me not finding any decent browser under 1 GB usage of ram in windows 11. If you somehow saw this and wanna use it, sure go ahead, since I have no idea what me and ai is doing, I wouldn't rely on this completely for serious banking or really important personal vault. But if you do have suggestion, I am open to it.
 
 ## Highlights
 
@@ -37,6 +37,7 @@
 | `Ctrl+K` / `Ctrl+Shift+P` | Command Palette |
 | `Ctrl+Alt+R` | Toggle Reader Mode |
 | `Ctrl+H` | Open History (`lite://history`) |
+| `Ctrl+J` | Open Downloads (`lite://downloads`) |
 | `Ctrl+F` | Find in Page |
 | `Ctrl+Shift+B` | Toggle Bookmarks Bar |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
