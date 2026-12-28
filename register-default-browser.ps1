@@ -23,7 +23,7 @@ Set-ItemProperty -Path "$regClient\DefaultIcon" -Name "(Default)" -Value "$exe,0
 Set-ItemProperty -Path "$regClient\shell\open\command" -Name "(Default)" -Value "`"$exe`" `"%1`""
 
 Set-ItemProperty -Path $regCap -Name "ApplicationName" -Value "LiteBrowser RS"
-Set-ItemProperty -Path $regCap -Name "ApplicationDescription" -Value "Ultra-low-RAM native Rust + WebView2 browser with built-in adblock-rust"
+Set-ItemProperty -Path $regCap -Name "ApplicationDescription" -Value "Low-RAM native Rust + WebView2 browser with built-in adblock-rust"
 Set-ItemProperty -Path $regCap -Name "ApplicationIcon" -Value "$exe,0"
 Set-ItemProperty -Path "$regCap\Startmenu" -Name "StartMenuInternet" -Value $appId
 
