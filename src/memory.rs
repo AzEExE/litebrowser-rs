@@ -106,8 +106,9 @@ impl MemoryStats {
 }
 
 /// Samples Private Working Set RAM (matching Windows Task Manager) for the Rust shell
-/// and all descendant WebView2 processes.
-pub fn sample_memory_stats() -> MemoryStats {
+/// and all WebView2 processes backing this browser instance (including when a second
+/// `litebrowser-rs.exe` process attaches to an existing shared `msedgewebview2.exe` root).
+pub fn sample_memory_stats(webview_browser_pid: u32) -> MemoryStats {
     unsafe {
         let my_pid = GetCurrentProcessId();
         let shell_bytes = get_process_private_working_set(my_pid);
@@ -137,6 +138,11 @@ pub fn sample_memory_stats() -> MemoryStats {
         visited.insert(my_pid);
         if let Some(kids) = children_map.get(&my_pid) {
             queue.extend(kids.iter().copied());
+        }
+        // Include the shared WebView2 root browser process (handles 2nd+ windows
+        // that attach to an existing msedgewebview2.exe spawned by another window).
+        if webview_browser_pid != 0 && webview_browser_pid != my_pid {
+            queue.push(webview_browser_pid);
         }
 
         let mut webview_bytes: u64 = 0;
