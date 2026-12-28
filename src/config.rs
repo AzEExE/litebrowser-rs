@@ -145,6 +145,10 @@ pub struct AppConfig {
     pub auto_pip_on_tab_switch: bool,
     #[serde(default)]
     pub vertical_tabs: bool,
+    #[serde(default = "default_sidebar_w")]
+    pub vertical_sidebar_width: i32,
+    #[serde(default)]
+    pub suppress_vertical_tabs_suggestion: bool,
     #[serde(default)]
     pub last_anim_boot_time: u64,
     #[serde(default)]
@@ -171,6 +175,10 @@ fn default_win_w() -> i32 {
 
 fn default_win_h() -> i32 {
     820
+}
+
+fn default_sidebar_w() -> i32 {
+    236
 }
 
 fn default_ram_ceiling() -> u64 {
@@ -262,6 +270,8 @@ impl Default for AppConfig {
             strip_tracking_params: true,
             auto_pip_on_tab_switch: true,
             vertical_tabs: false,
+            vertical_sidebar_width: default_sidebar_w(),
+            suppress_vertical_tabs_suggestion: false,
             last_anim_boot_time: 0,
             window_maximized: false,
             window_x: default_win_pos(),
