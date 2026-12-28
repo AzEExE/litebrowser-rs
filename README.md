@@ -1,8 +1,17 @@
-# LiteBrowser RS
+<p align="center">
+  <img src="assets/icon.png" alt="LiteBrowser RS Icon" width="96" height="96" />
+</p>
 
+<h1 align="center">LiteBrowser RS</h1>
+
+<p align="center">
+  An ultra-low-RAM native Windows 11 browser written in <strong>Rust</strong>, wrapping Windows 11's built-in <strong>WebView2</strong> runtime with <strong><code>adblock-rust</code></strong> compiled directly into a single ~4.8 MB executable.
+</p>
+
+> [!IMPORTANT]
+> **Note from the author**
+>
 > Hello, hope you guys have really wonderfull day, just FYI this project built for my own personal use, browsing daily and etc. Main reason of this thing's existence solely based on me not finding any decent browser under 1 GB usage of ram in windows 11. If you somehow saw this and wanna use it, sure go ahead, since I have no idea what me and ai is doing, I wouldn't rely on this completely for serious banking or really important personal vault. But if you do have suggestion, I am open to it.
-
-An ultra-low-RAM native Windows 11 browser written in **Rust**, wrapping Windows 11's built-in **WebView2** runtime with **`adblock-rust`** compiled directly into a single ~4.8 MB executable.
 
 ## Highlights
 
