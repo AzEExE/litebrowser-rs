@@ -4,6 +4,7 @@ mod adblock_engine;
 mod config;
 mod dark_menu;
 mod dark_mode;
+mod favicon;
 mod importer;
 mod memory;
 mod pages;
@@ -12,8 +13,9 @@ mod vault;
 mod webview;
 
 use crate::adblock_engine::AdblockService;
-use crate::config::{extract_domain, AppConfig, SessionTab};
+use crate::config::{extract_domain, AppConfig, DownloadRecord, SessionTab};
 use crate::dark_menu::{show_dark_menu, DarkMenuEntry};
+use crate::favicon::draw_favicon;
 use crate::importer::{
     detect_installed_browsers, import_browser_bookmarks, import_browser_history,
     import_html_bookmarks, import_passwords_csv, parse_netscape_cookies, pick_open_file,
@@ -26,7 +28,7 @@ use crate::webview::{
     navigate_or_internal, resume_webview, show_webview, soft_sleep_webview,
     sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute, try_enter_pip_on_leave,
     try_exit_pip_on_focus, EventQueue, WebViewEvent,
-    SHORTCUT_BACK, SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_FIND,
+    SHORTCUT_BACK, SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
     SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
     SHORTCUT_NEW_TAB,
     SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
@@ -40,8 +42,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment, ICoreWebView2_9};
-use windows::core::{w, Interface, HSTRING, PCWSTR};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -55,7 +57,7 @@ use windows::Win32::Graphics::Gdi::{
     MoveToEx, RemoveFontMemResourceEx, RoundRect, ScreenToClient, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, MONITORINFO,
+    FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -285,6 +287,7 @@ struct BrowserApp {
 
     hover_target: HitTarget,
     hit_rects: Vec<ButtonRect>,
+    last_menu_dismiss: Option<(HitTarget, Instant)>,
 }
 
 impl BrowserApp {
@@ -558,6 +561,7 @@ impl BrowserApp {
             status_toast: None,
             hover_target: HitTarget::None,
             hit_rects: Vec::new(),
+            last_menu_dismiss: None,
         });
 
         let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
@@ -703,7 +707,7 @@ impl BrowserApp {
             ("Action: Open History (Ctrl+H)", CMD_HISTORY_TAB),
             ("Action: Open Settings / Import / Cookies", CMD_SETTINGS),
             ("Action: Update Adblock Filter Lists", CMD_UPDATE_ADBLOCK),
-            ("Action: Open Downloads", CMD_DOWNLOADS),
+            ("Action: Open Downloads (Ctrl+J)", CMD_DOWNLOADS),
         ];
         for (lbl, cmd) in actions {
             if q.is_empty() || lbl.to_lowercase().contains(&q) {
@@ -907,6 +911,15 @@ impl BrowserApp {
         self.open_new_tab(Some("lite://history".to_string()), false);
     }
 
+    fn open_downloads_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
+            self.switch_to_tab(idx);
+            self.refresh_internal_tab(idx);
+            return;
+        }
+        self.open_new_tab(Some("lite://downloads".to_string()), false);
+    }
+
     fn refresh_internal_tab(&self, idx: usize) {
         if let Some(tab) = self.tabs.get(idx) {
             if tab.url.starts_with("lite://") {
@@ -996,6 +1009,8 @@ impl BrowserApp {
             tab.title = "Settings".to_string();
         } else if target_url == "lite://history" {
             tab.title = "History".to_string();
+        } else if target_url == "lite://downloads" {
+            tab.title = "Downloads".to_string();
         } else if target_url == "lite://newtab" {
             tab.title = if is_private {
                 "Private Tab".to_string()
@@ -1140,7 +1155,7 @@ impl BrowserApp {
         }
         tab.webview = None;
         if !tab.is_private && !tab.url.is_empty() && !tab.url.starts_with("lite://") {
-            self.closed_tabs.push(ClosedTab { url: tab.url });
+            self.closed_tabs.push(ClosedTab { url: tab.url.clone() });
             if self.closed_tabs.len() > 25 {
                 self.closed_tabs.remove(0);
             }
@@ -1287,10 +1302,18 @@ impl BrowserApp {
             tab.url = url.clone();
             if url == "lite://settings" {
                 tab.title = "Settings".to_string();
+                tab.set_favicon(None);
             } else if url == "lite://history" {
                 tab.title = "History".to_string();
+                tab.set_favicon(None);
+            } else if url == "lite://downloads" {
+                tab.title = "Downloads".to_string();
+                tab.set_favicon(None);
             } else if url == "lite://newtab" {
                 tab.title = "New Tab".to_string();
+                tab.set_favicon(None);
+            } else {
+                tab.set_favicon(None);
             }
             if let Some(wv) = &tab.webview {
                 navigate_or_internal(
@@ -1779,6 +1802,48 @@ impl BrowserApp {
                 }
                 self.set_toast("History cleared");
             }
+            "open_download_file" => {
+                if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
+                    if !path.is_empty() && std::path::Path::new(path).exists() {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", path])
+                            .spawn();
+                    } else {
+                        self.set_toast("File not found");
+                    }
+                }
+            }
+            "show_download_folder" => {
+                if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
+                    if !path.is_empty() {
+                        let arg = format!("/select,\"{}\"", path);
+                        let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+                    }
+                }
+            }
+            "delete_download_entry" => {
+                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.downloads.retain(|d| d.id != id);
+                        cfg.save();
+                    }
+                    if let Some(idx) = tab_idx {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
+            }
+            "clear_downloads" => {
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.downloads.retain(|d| d.state == "downloading");
+                    cfg.save();
+                }
+                if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
+                    self.refresh_internal_tab(idx);
+                }
+                self.set_toast("Downloads cleared");
+            }
             "import_browser" => {
                 let bid = val.get("browser_id").and_then(|v| v.as_str()).unwrap_or("");
                 let do_bm = val.get("bookmarks").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -2015,6 +2080,74 @@ impl BrowserApp {
                         need_repaint = true;
                     }
                 }
+                WebViewEvent::FaviconReady {
+                    tab_id,
+                    hbitmap_raw,
+                } => {
+                    let hbmp = HBITMAP(hbitmap_raw as _);
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.set_favicon(Some(hbmp));
+                        need_repaint = true;
+                    } else {
+                        unsafe {
+                            let _ = DeleteObject(hbmp);
+                        }
+                    }
+                }
+                WebViewEvent::DownloadUpdated {
+                    id,
+                    filename,
+                    path,
+                    url,
+                    total_bytes,
+                    received_bytes,
+                    state,
+                } => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut is_new = false;
+                    {
+                        let mut cfg = self.config.borrow_mut();
+                        if let Some(existing) = cfg.downloads.iter_mut().find(|d| d.id == id) {
+                            existing.total_bytes = total_bytes;
+                            existing.received_bytes = received_bytes;
+                            existing.state = state.clone();
+                        } else {
+                            is_new = true;
+                            cfg.downloads.insert(
+                                0,
+                                DownloadRecord {
+                                    id,
+                                    filename: filename.clone(),
+                                    path,
+                                    url,
+                                    total_bytes,
+                                    received_bytes,
+                                    state: state.clone(),
+                                    timestamp: now,
+                                },
+                            );
+                            if cfg.downloads.len() > 100 {
+                                cfg.downloads.truncate(100);
+                            }
+                        }
+                        if state != "downloading" || is_new {
+                            cfg.save();
+                        }
+                    }
+                    if is_new {
+                        self.set_toast(format!("Downloading {}", truncate_str(&filename, 18)));
+                    } else if state == "completed" {
+                        self.set_toast(format!("Saved {}", truncate_str(&filename, 20)));
+                    } else if state == "interrupted" {
+                        self.set_toast("Download interrupted");
+                    }
+                    if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
+                        self.refresh_internal_tab(idx);
+                    }
+                }
                 WebViewEvent::OpenNewTab { url } => {
                     self.open_new_tab(Some(url), false);
                     need_repaint = true;
@@ -2154,6 +2287,7 @@ impl BrowserApp {
             SHORTCUT_RELOAD => self.reload_or_stop(),
             SHORTCUT_FIND => self.toggle_find_bar(!self.find_visible),
             SHORTCUT_HISTORY => self.open_history_tab(),
+            SHORTCUT_DOWNLOADS => self.open_downloads_tab(),
             SHORTCUT_ZOOM_IN => self.adjust_zoom(Some(0.1)),
             SHORTCUT_ZOOM_OUT => self.adjust_zoom(Some(-0.1)),
             SHORTCUT_ZOOM_RESET => self.adjust_zoom(None),
@@ -2212,18 +2346,6 @@ impl BrowserApp {
         }
     }
 
-    fn open_downloads_dialog(&self) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            if let Some(wv) = &tab.webview {
-                if let Ok(wv9) = wv.cast::<ICoreWebView2_9>() {
-                    unsafe {
-                        let _ = wv9.OpenDefaultDownloadDialog();
-                    }
-                }
-            }
-        }
-    }
-
     fn run_menu_command(&mut self, id: u32) {
         match id {
             CMD_NEW_TAB => self.open_new_tab(None, true),
@@ -2233,7 +2355,7 @@ impl BrowserApp {
             CMD_COMMAND_PALETTE => self.open_command_palette(),
             CMD_READER_MODE => self.toggle_reader_active(),
             CMD_TOGGLE_BOOKMARKS => self.handle_shortcut(SHORTCUT_TOGGLE_BOOKMARKS),
-            CMD_DOWNLOADS => self.open_downloads_dialog(),
+            CMD_DOWNLOADS => self.open_downloads_tab(),
             CMD_SLEEP_BG => self.sleep_all_background_tabs(false),
             CMD_DISCARD_BG => self.sleep_all_background_tabs(true),
             CMD_LOW_RAM_MODE => {
@@ -2316,7 +2438,9 @@ impl BrowserApp {
             self.font_icon_sm,
             entries,
         );
-        if cmd_id >= CMD_SEARCH_ENGINE_BASE {
+        if cmd_id == 0 {
+            self.last_menu_dismiss = Some((HitTarget::SearchEngine, Instant::now()));
+        } else if cmd_id >= CMD_SEARCH_ENGINE_BASE {
             let idx = (cmd_id - CMD_SEARCH_ENGINE_BASE) as usize;
             let name = {
                 let mut cfg = self.config.borrow_mut();
@@ -2481,7 +2605,7 @@ impl BrowserApp {
             DarkMenuEntry::submenu(RI_STAR_FILL, "Bookmarks", bm_entries),
             DarkMenuEntry::item(CMD_HISTORY_TAB, RI_REFRESH, "History", "Ctrl+H"),
             DarkMenuEntry::submenu(RI_REFRESH, "Recent History", hist_entries),
-            DarkMenuEntry::item(CMD_DOWNLOADS, RI_ARROW_DOWN, "Downloads", ""),
+            DarkMenuEntry::item(CMD_DOWNLOADS, RI_ARROW_DOWN, "Downloads", "Ctrl+J"),
             DarkMenuEntry::Separator,
             DarkMenuEntry::check_item(
                 CMD_TOGGLE_AUTO_PIP,
@@ -2542,7 +2666,11 @@ impl BrowserApp {
             self.font_icon_sm,
             entries,
         );
-        self.run_menu_command(cmd);
+        if cmd == 0 {
+            self.last_menu_dismiss = Some((HitTarget::Menu, Instant::now()));
+        } else {
+            self.run_menu_command(cmd);
+        }
     }
 
     fn show_tab_context_menu(&mut self, tab_idx: usize, x: i32, y: i32) {
@@ -2632,6 +2760,12 @@ impl BrowserApp {
     fn on_left_click(&mut self, x: i32, y: i32) {
         self.hide_popups();
         let (target, rect) = self.hit_test(x, y);
+        // Clicking the same toolbar menu button that just dismissed the popup closes it cleanly
+        if let Some((prev_target, ts)) = self.last_menu_dismiss.take() {
+            if prev_target == target && ts.elapsed() < Duration::from_millis(260) {
+                return;
+            }
+        }
         match target {
             HitTarget::Tab(i) => self.switch_to_tab(i),
             HitTarget::TabClose(i) => self.close_tab(i),
@@ -2964,8 +3098,46 @@ impl BrowserApp {
                     text_right = aud_r.left - self.scale(3);
                 }
 
+                // Website favicon (16x16) or subtle internal icon on the left of each tab
+                let fav_sz = self.scale(15);
+                let fav_x = tr.left + self.scale(8);
+                let fav_y = tr.top + (tr.bottom - tr.top - fav_sz) / 2;
+                let mut text_left = tr.left + self.scale(10);
+                if text_right - fav_x > fav_sz + self.scale(18) {
+                    if let Some(hbmp) = tab.favicon {
+                        draw_favicon(mem_dc, hbmp, fav_x, fav_y, fav_sz, 32);
+                    } else {
+                        let (fallback_glyph, fallback_col) = if tab.is_private {
+                            (RI_PRIVATE, rgb(186, 152, 255))
+                        } else if tab.url == "lite://downloads" {
+                            (RI_ARROW_DOWN, rgb(110, 198, 160))
+                        } else if tab.url == "lite://history" {
+                            (RI_REFRESH, rgb(146, 164, 232))
+                        } else if tab.url == "lite://settings" {
+                            (RI_LOCK, COL_TEXT_MUTED)
+                        } else {
+                            (RI_STAR_LINE, COL_TEXT_MUTED)
+                        };
+                        let fav_r = RECT {
+                            left: fav_x,
+                            top: fav_y,
+                            right: fav_x + fav_sz,
+                            bottom: fav_y + fav_sz,
+                        };
+                        draw_text(
+                            mem_dc,
+                            fallback_glyph,
+                            fav_r,
+                            self.font_icon_sm,
+                            fallback_col,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                    text_left = fav_x + fav_sz + self.scale(6);
+                }
+
                 let text_r = RECT {
-                    left: tr.left + self.scale(10),
+                    left: text_left,
                     top: tr.top + self.scale(1),
                     right: text_right,
                     bottom: tr.bottom - self.scale(1),
@@ -3884,6 +4056,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 (true, false, false, 0x46) => app.handle_shortcut(SHORTCUT_FIND),
                 (true, false, false, 0x48) => app.handle_shortcut(SHORTCUT_HISTORY),
+                (true, false, false, 0x4A) => app.handle_shortcut(SHORTCUT_DOWNLOADS),
                 (true, true, false, 0x42) => app.handle_shortcut(SHORTCUT_TOGGLE_BOOKMARKS),
                 (true, false, true, 0x52) => app.handle_shortcut(SHORTCUT_READER_MODE),
                 (true, false, false, k) if k == VK_OEM_PLUS.0 as u32 => {
@@ -4012,6 +4185,7 @@ unsafe extern "system" fn omnibox_subclass_proc(
                 (true, true, 0x4E) => Some(SHORTCUT_NEW_PRIVATE_TAB),
                 (true, false, 0x57) => Some(SHORTCUT_CLOSE_TAB),
                 (true, false, 0x48) => Some(SHORTCUT_HISTORY),
+                (true, false, 0x4A) => Some(SHORTCUT_DOWNLOADS),
                 (true, false, 0x4B) | (true, true, 0x50) => Some(SHORTCUT_COMMAND_PALETTE),
                 (true, false, 0x4C) => Some(SHORTCUT_FOCUS_OMNIBOX),
                 (true, false, 0x52) => Some(SHORTCUT_RELOAD),
