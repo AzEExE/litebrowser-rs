@@ -25,6 +25,7 @@ An ultra-low-RAM native Windows 11 browser written in **Rust**, wrapping Windows
 | `Ctrl+L` | Focus Address Bar |
 | `Ctrl+K` / `Ctrl+Shift+P` | Command Palette |
 | `Ctrl+Alt+R` | Toggle Reader Mode |
+| `Ctrl+H` | Open History (`lite://history`) |
 | `Ctrl+F` | Find in Page |
 | `Ctrl+Shift+B` | Toggle Bookmarks Bar |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
