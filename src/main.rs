@@ -67,28 +67,29 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT,
-    VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, IsZoomed, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT, EN_CHANGE,
-    EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE,
-    WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
+    EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG,
+    NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // Embedded Remix Icon 4.6.0 TrueType font
@@ -223,6 +224,9 @@ enum HitTarget {
     FindPrev,
     FindNext,
     FindClose,
+    BannerEnableVertical,
+    BannerDismiss,
+    BannerDontAskAgain,
 }
 
 #[derive(Clone, Copy)]
@@ -290,6 +294,8 @@ struct BrowserApp {
     hit_rects: Vec<ButtonRect>,
     last_menu_dismiss: Option<(HitTarget, Instant)>,
     vertical_tab_scroll: i32,
+    dragging_sidebar: bool,
+    show_vertical_tabs_banner: bool,
 }
 
 impl BrowserApp {
@@ -565,6 +571,8 @@ impl BrowserApp {
             hit_rects: Vec::new(),
             last_menu_dismiss: None,
             vertical_tab_scroll: 0,
+            dragging_sidebar: false,
+            show_vertical_tabs_banner: false,
         });
 
         let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
@@ -589,7 +597,11 @@ impl BrowserApp {
     }
 
     fn nav_bar_height(&self) -> i32 {
-        self.scale(40)
+        if self.config.borrow().vertical_tabs {
+            0
+        } else {
+            self.scale(40)
+        }
     }
 
     fn nav_control_height(&self) -> i32 {
@@ -599,6 +611,14 @@ impl BrowserApp {
     fn bookmarks_bar_height(&self) -> i32 {
         if self.config.borrow().show_bookmarks_bar {
             self.scale(28)
+        } else {
+            0
+        }
+    }
+
+    fn banner_height(&self) -> i32 {
+        if self.show_vertical_tabs_banner && !self.config.borrow().vertical_tabs {
+            self.scale(34)
         } else {
             0
         }
@@ -616,15 +636,22 @@ impl BrowserApp {
         self.tab_bar_height()
             + self.nav_bar_height()
             + self.bookmarks_bar_height()
+            + self.banner_height()
             + self.find_bar_height()
     }
 
     fn sidebar_width(&self) -> i32 {
-        if self.config.borrow().vertical_tabs {
-            self.scale(214)
+        let cfg = self.config.borrow();
+        if cfg.vertical_tabs {
+            self.scale(cfg.vertical_sidebar_width.clamp(196, 440))
         } else {
             0
         }
+    }
+
+    fn is_on_sidebar_resize_edge(&self, x: i32, y: i32) -> bool {
+        let sb_w = self.sidebar_width();
+        sb_w > 0 && y >= self.tab_bar_height() && (x - sb_w).abs() <= self.scale(4)
     }
 
     fn content_rect(&self) -> RECT {
@@ -1060,25 +1087,17 @@ impl BrowserApp {
         self.update_layout();
         self.repaint();
 
-        // Gently suggest Vertical Tabs on the 16th open tab, then every 3rd tab after (19, 22, 25...)
+        // Silent non-blocking custom UI suggestion banner on the 16th open tab,
+        // then every 3rd tab after (19, 22, 25...), unless user clicked "Do not repeat".
         let tab_count = self.tabs.len();
-        let is_vertical = self.config.borrow().vertical_tabs;
-        if !is_vertical && tab_count >= 16 && (tab_count - 16) % 3 == 0 {
-            let msg = HSTRING::from(format!(
-                "You have {} tabs open.\n\nWould you like to switch to Vertical Tabs for a cleaner sidebar layout?",
-                tab_count
-            ));
-            let resp = unsafe {
-                MessageBoxW(
-                    self.hwnd,
-                    &msg,
-                    w!("Try Vertical Tabs? - LiteBrowser RS"),
-                    MB_YESNO | MB_ICONQUESTION,
-                )
-            };
-            if resp == IDYES {
-                self.toggle_vertical_tabs();
-            }
+        let (is_vertical, suppressed) = {
+            let c = self.config.borrow();
+            (c.vertical_tabs, c.suppress_vertical_tabs_suggestion)
+        };
+        if !is_vertical && !suppressed && tab_count >= 16 && (tab_count - 16) % 3 == 0 {
+            self.show_vertical_tabs_banner = true;
+            self.update_layout();
+            self.repaint();
         }
     }
 
@@ -1089,6 +1108,9 @@ impl BrowserApp {
             cfg.save();
             cfg.vertical_tabs
         };
+        if next {
+            self.show_vertical_tabs_banner = false;
+        }
         self.vertical_tab_scroll = 0;
         self.update_layout();
         self.set_toast(format!("Vertical Tabs {}", if next { "ON" } else { "OFF" }));
@@ -2252,31 +2274,54 @@ impl BrowserApp {
         let w = (rc.right - rc.left).max(400);
         let nav_top = self.tab_bar_height();
         let nav_h = self.nav_bar_height();
+        let vertical = self.config.borrow().vertical_tabs;
+        let sb_w = self.sidebar_width();
 
-        let (left_end, right_start) = self.nav_right_metrics(w);
-        let omni_w = (right_start - left_end).max(self.scale(100));
-        let omni_h = self.scale(18);
-        let omni_y = nav_top + (nav_h - omni_h) / 2;
+        if vertical {
+            // Omnibox lives inside Row 2 of the left vertical sidebar
+            let pad = self.scale(8);
+            let omni_box_y = nav_top + self.scale(38);
+            let omni_box_h = self.scale(28);
+            let omni_h = self.scale(18);
+            let se_w = self.scale(34);
+            let omni_x = pad + se_w + self.scale(26);
+            let omni_w = (sb_w - pad - omni_x - self.scale(6)).max(48);
+            unsafe {
+                let _ = MoveWindow(
+                    self.omnibox,
+                    omni_x,
+                    omni_box_y + (omni_box_h - omni_h) / 2,
+                    omni_w,
+                    omni_h,
+                    true,
+                );
+            }
+        } else {
+            let (left_end, right_start) = self.nav_right_metrics(w);
+            let omni_w = (right_start - left_end).max(self.scale(100));
+            let omni_h = self.scale(18);
+            let omni_y = nav_top + (nav_h - omni_h) / 2;
 
-        unsafe {
-            let _ = MoveWindow(
-                self.omnibox,
-                left_end + self.scale(28),
-                omni_y,
-                (omni_w - self.scale(36)).max(60),
-                omni_h,
-                true,
-            );
+            unsafe {
+                let _ = MoveWindow(
+                    self.omnibox,
+                    left_end + self.scale(28),
+                    omni_y,
+                    (omni_w - self.scale(36)).max(60),
+                    omni_h,
+                    true,
+                );
+            }
         }
 
         if self.find_visible {
-            let find_top = nav_top + nav_h + self.bookmarks_bar_height();
+            let find_top = nav_top + nav_h + self.bookmarks_bar_height() + self.banner_height();
             let fh = self.find_bar_height();
             let eh = self.scale(18);
             unsafe {
                 let _ = MoveWindow(
                     self.find_edit,
-                    self.scale(56),
+                    sb_w + self.scale(56),
                     find_top + (fh - eh) / 2,
                     self.scale(240),
                     eh,
@@ -2875,6 +2920,25 @@ impl BrowserApp {
             HitTarget::FindPrev => self.trigger_find(true),
             HitTarget::FindNext => self.trigger_find(false),
             HitTarget::FindClose => self.toggle_find_bar(false),
+            HitTarget::BannerEnableVertical => {
+                self.show_vertical_tabs_banner = false;
+                self.toggle_vertical_tabs();
+            }
+            HitTarget::BannerDismiss => {
+                self.show_vertical_tabs_banner = false;
+                self.update_layout();
+                self.repaint();
+            }
+            HitTarget::BannerDontAskAgain => {
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.suppress_vertical_tabs_suggestion = true;
+                    cfg.save();
+                }
+                self.show_vertical_tabs_banner = false;
+                self.update_layout();
+                self.repaint();
+            }
             HitTarget::None => {}
         }
     }
@@ -3276,15 +3340,10 @@ impl BrowserApp {
             self.hit_rects.push(ButtonRect { target: HitTarget::NewTab, rect: plus_r });
             }
 
-            // 2. Navigation Bar
+            // 2. Navigation Bar (only across top in Horizontal Tabs mode;
+            //    in Vertical Tabs mode all controls live cleanly on top of the sidebar!)
             let nav_top = tab_h;
             let nav_h = self.nav_bar_height();
-            fill_solid(
-                mem_dc,
-                RECT { left: 0, top: nav_top, right: w, bottom: nav_top + nav_h },
-                COL_NAV_BG,
-            );
-
             let pad = self.scale(8);
             let btn_h = self.nav_control_height();
             let btn_sq = btn_h;
@@ -3304,6 +3363,13 @@ impl BrowserApp {
                     )
                 })
                 .unwrap_or((false, false, false, String::new(), 0));
+
+            if !vertical_tabs {
+            fill_solid(
+                mem_dc,
+                RECT { left: 0, top: nav_top, right: w, bottom: nav_top + nav_h },
+                COL_NAV_BG,
+            );
 
             let mut nx = pad;
             let back_r = RECT { left: nx, top: btn_y, right: nx + btn_sq, bottom: btn_y + btn_h };
@@ -3477,17 +3543,19 @@ impl BrowserApp {
             // Hamburger menu
             let menu_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
             self.draw_icon_button(mem_dc, menu_r, RI_MENU, HitTarget::Menu, true, None, None);
+            } // end horizontal nav bar
 
             // 3. Optional Bookmarks Bar
+            let sb_x0 = self.sidebar_width();
             let mut cur_y = nav_top + nav_h;
             let bm_h = self.bookmarks_bar_height();
             if bm_h > 0 {
                 fill_solid(
                     mem_dc,
-                    RECT { left: 0, top: cur_y, right: w, bottom: cur_y + bm_h },
+                    RECT { left: sb_x0, top: cur_y, right: w, bottom: cur_y + bm_h },
                     COL_TAB_INACTIVE,
                 );
-                let mut bx = pad;
+                let mut bx = sb_x0 + pad;
                 let bms: Vec<(String, String)> = self
                     .config
                     .borrow()
@@ -3534,21 +3602,138 @@ impl BrowserApp {
                 cur_y += bm_h;
             }
 
+            // 3b. Silent Custom UI Suggestion Banner (Vertical Tabs on 16th+ tab)
+            let ban_h = self.banner_height();
+            if ban_h > 0 {
+                let ban_bg = rgb(28, 26, 46);
+                fill_solid(
+                    mem_dc,
+                    RECT { left: sb_x0, top: cur_y, right: w, bottom: cur_y + ban_h },
+                    ban_bg,
+                );
+                let by = cur_y + self.scale(4);
+                let bh = ban_h - self.scale(8);
+                let dont_w = self.scale(158);
+                let later_w = self.scale(72);
+                let yes_w = self.scale(134);
+                let bgap = self.scale(6);
+
+                let dont_r = RECT {
+                    left: w - pad - dont_w,
+                    top: by,
+                    right: w - pad,
+                    bottom: by + bh,
+                };
+                let later_r = RECT {
+                    left: dont_r.left - bgap - later_w,
+                    top: by,
+                    right: dont_r.left - bgap,
+                    bottom: by + bh,
+                };
+                let yes_r = RECT {
+                    left: later_r.left - bgap - yes_w,
+                    top: by,
+                    right: later_r.left - bgap,
+                    bottom: by + bh,
+                };
+
+                let msg = format!(
+                    "You have {} tabs open — try Vertical Tabs for a cleaner sidebar?",
+                    self.tabs.len()
+                );
+                let msg_r = RECT {
+                    left: sb_x0 + self.scale(12),
+                    top: cur_y,
+                    right: (yes_r.left - self.scale(10)).max(sb_x0 + self.scale(80)),
+                    bottom: cur_y + ban_h,
+                };
+                draw_text(
+                    mem_dc,
+                    &msg,
+                    msg_r,
+                    self.font_small,
+                    COL_TEXT,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+
+                // "Switch to Vertical" primary pill
+                let yes_bg = if self.hover_target == HitTarget::BannerEnableVertical {
+                    rgb(122, 98, 240)
+                } else {
+                    COL_ACCENT_DARK
+                };
+                draw_rounded_pill(mem_dc, yes_r, yes_bg, yes_bg, self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "Switch to Vertical",
+                    yes_r,
+                    self.font_small,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.hit_rects.push(ButtonRect {
+                    target: HitTarget::BannerEnableVertical,
+                    rect: yes_r,
+                });
+
+                // "Not now" pill
+                let later_bg = if self.hover_target == HitTarget::BannerDismiss {
+                    COL_TAB_HOVER
+                } else {
+                    COL_PILL_BG
+                };
+                draw_rounded_pill(mem_dc, later_r, later_bg, COL_BORDER, self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "Not now",
+                    later_r,
+                    self.font_small,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.hit_rects.push(ButtonRect {
+                    target: HitTarget::BannerDismiss,
+                    rect: later_r,
+                });
+
+                // "Do not repeat" pill
+                let dont_bg = if self.hover_target == HitTarget::BannerDontAskAgain {
+                    COL_TAB_HOVER
+                } else {
+                    ban_bg
+                };
+                draw_rounded_pill(mem_dc, dont_r, dont_bg, COL_BORDER, self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "Do not repeat this suggestion",
+                    dont_r,
+                    self.font_tiny,
+                    COL_TEXT_MUTED,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.hit_rects.push(ButtonRect {
+                    target: HitTarget::BannerDontAskAgain,
+                    rect: dont_r,
+                });
+
+                cur_y += ban_h;
+            }
+
             // 4. Optional Find-in-Page Bar
             let find_h = self.find_bar_height();
             if find_h > 0 {
                 fill_solid(
                     mem_dc,
-                    RECT { left: 0, top: cur_y, right: w, bottom: cur_y + find_h },
+                    RECT { left: sb_x0, top: cur_y, right: w, bottom: cur_y + find_h },
                     COL_TAB_ACTIVE,
                 );
                 draw_text(
                     mem_dc,
                     "Find:",
                     RECT {
-                        left: self.scale(10),
+                        left: sb_x0 + self.scale(10),
                         top: cur_y,
-                        right: self.scale(52),
+                        right: sb_x0 + self.scale(52),
                         bottom: cur_y + find_h,
                     },
                     self.font_small,
@@ -3557,11 +3742,11 @@ impl BrowserApp {
                 );
                 let fy = cur_y + self.scale(4);
                 let fbh = find_h - self.scale(8);
-                let prev_r = RECT { left: self.scale(306), top: fy, right: self.scale(334), bottom: fy + fbh };
+                let prev_r = RECT { left: sb_x0 + self.scale(306), top: fy, right: sb_x0 + self.scale(334), bottom: fy + fbh };
                 self.draw_icon_button(mem_dc, prev_r, RI_ARROW_UP, HitTarget::FindPrev, true, Some(COL_PILL_BG), None);
-                let next_r = RECT { left: self.scale(338), top: fy, right: self.scale(366), bottom: fy + fbh };
+                let next_r = RECT { left: sb_x0 + self.scale(338), top: fy, right: sb_x0 + self.scale(366), bottom: fy + fbh };
                 self.draw_icon_button(mem_dc, next_r, RI_ARROW_DOWN, HitTarget::FindNext, true, Some(COL_PILL_BG), None);
-                let close_r = RECT { left: self.scale(370), top: fy, right: self.scale(398), bottom: fy + fbh };
+                let close_r = RECT { left: sb_x0 + self.scale(370), top: fy, right: sb_x0 + self.scale(398), bottom: fy + fbh };
                 self.draw_icon_button(mem_dc, close_r, RI_CLOSE, HitTarget::FindClose, true, Some(COL_PILL_BG), None);
                 cur_y += find_h;
             }
@@ -3578,10 +3763,11 @@ impl BrowserApp {
             let _ = DeleteObject(mem_bmp);
             let _ = DeleteDC(mem_dc);
 
-            // Double-buffered Vertical Tabs Sidebar (when enabled)
-            if vertical_tabs && h > chrome_h {
+            // Double-buffered Vertical Tabs Sidebar (with all nav controls + address bar on top!)
+            if vertical_tabs && h > tab_h {
                 let sb_w = self.sidebar_width();
-                let sb_h = h - chrome_h;
+                let sb_top = tab_h;
+                let sb_h = h - sb_top;
                 let sb_dc = CreateCompatibleDC(hdc);
                 let sb_bmp = CreateCompatibleBitmap(hdc, sb_w, sb_h);
                 let old_sb_bmp = SelectObject(sb_dc, sb_bmp);
@@ -3592,31 +3778,162 @@ impl BrowserApp {
                     RECT { left: 0, top: 0, right: sb_w, bottom: sb_h },
                     COL_TITLE_BG,
                 );
-                let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-                let old_pen = SelectObject(sb_dc, pen);
+
+                // Sidebar Header Panel (Row 1: Controls, Row 2: Search Engine + Omnibox)
+                let hdr_h = self.scale(74);
+                fill_solid(
+                    sb_dc,
+                    RECT { left: 0, top: 0, right: sb_w - 1, bottom: hdr_h },
+                    COL_NAV_BG,
+                );
+
+                // Helper to register sidebar hit rects translated by sb_top
+                let hit_before = self.hit_rects.len();
+
+                // Row 1: Back, Forward, Reload | [spacer] | Dark, Adblock, Star, Menu
+                let sb_pad = self.scale(8);
+                let c_sz = self.scale(24);
+                let c_y = self.scale(6);
+                let c_gap = self.scale(3);
+
+                let back_r = RECT { left: sb_pad, top: c_y, right: sb_pad + c_sz, bottom: c_y + c_sz };
+                self.draw_icon_button(sb_dc, back_r, RI_ARROW_LEFT, HitTarget::Back, can_back, None, None);
+                let fwd_r = RECT { left: back_r.right + c_gap, top: c_y, right: back_r.right + c_gap + c_sz, bottom: c_y + c_sz };
+                self.draw_icon_button(sb_dc, fwd_r, RI_ARROW_RIGHT, HitTarget::Forward, can_fwd, None, None);
+                let rel_r = RECT { left: fwd_r.right + c_gap, top: c_y, right: fwd_r.right + c_gap + c_sz, bottom: c_y + c_sz };
+                self.draw_icon_button(
+                    sb_dc,
+                    rel_r,
+                    if is_loading { RI_CLOSE } else { RI_REFRESH },
+                    HitTarget::Reload,
+                    true,
+                    None,
+                    None,
+                );
+
+                let domain = extract_domain(&cur_url);
+                let dark_on = self.config.borrow().is_dark_mode_enabled_for_domain(&domain);
+                let ad_on = self.config.borrow().is_adblock_enabled_for_domain(&domain);
+                let bookmarked = self.config.borrow().is_bookmarked(&cur_url);
+
+                let menu_r = RECT { left: sb_w - sb_pad - c_sz, top: c_y, right: sb_w - sb_pad, bottom: c_y + c_sz };
+                let star_r = RECT { left: menu_r.left - c_gap - c_sz, top: c_y, right: menu_r.left - c_gap, bottom: c_y + c_sz };
+                let ad_r = RECT { left: star_r.left - c_gap - c_sz, top: c_y, right: star_r.left - c_gap, bottom: c_y + c_sz };
+                let dark_r = RECT { left: ad_r.left - c_gap - c_sz, top: c_y, right: ad_r.left - c_gap, bottom: c_y + c_sz };
+
+                self.draw_icon_button(
+                    sb_dc,
+                    dark_r,
+                    if dark_on { RI_MOON } else { RI_SUN },
+                    HitTarget::DarkMode,
+                    true,
+                    Some(if dark_on { COL_ACCENT_DARK } else { COL_PILL_BG }),
+                    Some(if dark_on { COL_TEXT } else { rgb(235, 195, 92) }),
+                );
+                self.draw_icon_button(
+                    sb_dc,
+                    ad_r,
+                    if ad_on { RI_SHIELD_CHECK } else { RI_SHIELD_OFF },
+                    HitTarget::Adblock,
+                    true,
+                    Some(if ad_on { COL_ACCENT_ADBLOCK } else { COL_ACCENT_OFF }),
+                    Some(if ad_on { COL_TEXT } else { COL_TEXT_MUTED }),
+                );
+                self.draw_icon_button(
+                    sb_dc,
+                    star_r,
+                    if bookmarked { RI_STAR_FILL } else { RI_STAR_LINE },
+                    HitTarget::BookmarkStar,
+                    true,
+                    None,
+                    Some(if bookmarked { rgb(245, 200, 76) } else { COL_TEXT }),
+                );
+                self.draw_icon_button(sb_dc, menu_r, RI_MENU, HitTarget::Menu, true, None, None);
+
+                // Row 2: Search Engine button + Omnibox pill (native EDIT floats inside)
+                let o_y = self.scale(38);
+                let o_h = self.scale(28);
+                let se_w = self.scale(34);
+                let se_r = RECT { left: sb_pad, top: o_y, right: sb_pad + se_w, bottom: o_y + o_h };
+                let se_bg = if self.hover_target == HitTarget::SearchEngine {
+                    COL_TAB_HOVER
+                } else {
+                    COL_PILL_BG
+                };
+                draw_rounded_pill(sb_dc, se_r, se_bg, COL_BORDER, self.scale(7));
+                let se_lbl = self.config.borrow().current_search_engine().short_label.clone();
+                draw_text(
+                    sb_dc,
+                    &se_lbl,
+                    se_r,
+                    self.font_tiny,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.hit_rects.push(ButtonRect { target: HitTarget::SearchEngine, rect: se_r });
+
+                let omni_r = RECT {
+                    left: se_r.right + self.scale(4),
+                    top: o_y,
+                    right: sb_w - sb_pad,
+                    bottom: o_y + o_h,
+                };
+                draw_rounded_pill(sb_dc, omni_r, COL_INPUT_BG, COL_BORDER, self.scale(8));
+                let lock_r = RECT {
+                    left: omni_r.left + self.scale(4),
+                    top: omni_r.top,
+                    right: omni_r.left + self.scale(20),
+                    bottom: omni_r.bottom,
+                };
+                let (lock_glyph, lock_col) = if cur_url.starts_with("https://") {
+                    (RI_LOCK, rgb(86, 206, 138))
+                } else if cur_url.starts_with("http://") {
+                    (RI_LOCK_UNLOCK, rgb(235, 118, 108))
+                } else {
+                    (RI_SHIELD_CHECK, COL_TEXT_MUTED)
+                };
+                draw_text(
+                    sb_dc,
+                    lock_glyph,
+                    lock_r,
+                    self.font_icon_sm,
+                    lock_col,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                // Shift header hit_rects by sb_top into main window coordinates
+                for br in &mut self.hit_rects[hit_before..] {
+                    br.rect.top += sb_top;
+                    br.rect.bottom += sb_top;
+                }
+
+                // Divider below sidebar header + right resize border
+                let sep_pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+                let old_sp = SelectObject(sb_dc, sep_pen);
+                let _ = MoveToEx(sb_dc, 0, hdr_h - 1, None);
+                let _ = LineTo(sb_dc, sb_w - 1, hdr_h - 1);
                 let _ = MoveToEx(sb_dc, sb_w - 1, 0, None);
                 let _ = LineTo(sb_dc, sb_w - 1, sb_h);
-                SelectObject(sb_dc, old_pen);
-                let _ = DeleteObject(pen);
+                SelectObject(sb_dc, old_sp);
+                let _ = DeleteObject(sep_pen);
 
-                let pad = self.scale(8);
                 let row_h = self.scale(32);
                 let row_gap = self.scale(4);
-                let mut sy = pad - self.vertical_tab_scroll;
+                let mut sy = hdr_h + sb_pad - self.vertical_tab_scroll;
 
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let tr_local = RECT {
-                        left: pad,
+                        left: sb_pad,
                         top: sy,
-                        right: sb_w - pad,
+                        right: sb_w - sb_pad,
                         bottom: sy + row_h,
                     };
-                    if tr_local.bottom >= 0 && tr_local.top <= sb_h {
+                    if tr_local.bottom >= hdr_h && tr_local.top <= sb_h {
                         let tr_win = RECT {
                             left: tr_local.left,
-                            top: tr_local.top + chrome_h,
+                            top: tr_local.top + sb_top,
                             right: tr_local.right,
-                            bottom: tr_local.bottom + chrome_h,
+                            bottom: tr_local.bottom + sb_top,
                         };
                         let is_active = i == self.active_tab;
                         let bg = if is_active {
@@ -3644,9 +3961,9 @@ impl BrowserApp {
                             target: HitTarget::TabClose(i),
                             rect: RECT {
                                 left: close_local.left,
-                                top: close_local.top + chrome_h,
+                                top: close_local.top + sb_top,
                                 right: close_local.right,
-                                bottom: close_local.bottom + chrome_h,
+                                bottom: close_local.bottom + sb_top,
                             },
                         });
 
@@ -3670,9 +3987,9 @@ impl BrowserApp {
                                 target: HitTarget::TabAudio(i),
                                 rect: RECT {
                                     left: aud_local.left,
-                                    top: aud_local.top + chrome_h,
+                                    top: aud_local.top + sb_top,
                                     right: aud_local.right,
-                                    bottom: aud_local.bottom + chrome_h,
+                                    bottom: aud_local.bottom + sb_top,
                                 },
                             });
                             text_right = aud_local.left - self.scale(3);
@@ -3733,12 +4050,12 @@ impl BrowserApp {
 
                 // "+ New Tab" button at bottom of vertical tab list
                 let new_local = RECT {
-                    left: pad,
+                    left: sb_pad,
                     top: sy + self.scale(2),
-                    right: sb_w - pad,
+                    right: sb_w - sb_pad,
                     bottom: sy + self.scale(2) + row_h,
                 };
-                if new_local.bottom >= 0 && new_local.top <= sb_h {
+                if new_local.bottom >= hdr_h && new_local.top <= sb_h {
                     let nb_bg = if self.hover_target == HitTarget::NewTab {
                         COL_TAB_HOVER
                     } else {
@@ -3757,14 +4074,14 @@ impl BrowserApp {
                         target: HitTarget::NewTab,
                         rect: RECT {
                             left: new_local.left,
-                            top: new_local.top + chrome_h,
+                            top: new_local.top + sb_top,
                             right: new_local.right,
-                            bottom: new_local.bottom + chrome_h,
+                            bottom: new_local.bottom + sb_top,
                         },
                     });
                 }
 
-                let _ = BitBlt(hdc, 0, chrome_h, sb_w, sb_h, sb_dc, 0, 0, SRCCOPY);
+                let _ = BitBlt(hdc, 0, sb_top, sb_w, sb_h, sb_dc, 0, 0, SRCCOPY);
                 SelectObject(sb_dc, old_sb_bmp);
                 let _ = DeleteObject(sb_bmp);
                 let _ = DeleteDC(sb_dc);
@@ -4178,11 +4495,12 @@ unsafe extern "system" fn wnd_proc(
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                if pt.x < app.sidebar_width() && pt.y >= app.chrome_height() {
+                let tabs_top = app.tab_bar_height() + app.scale(74);
+                if pt.x < app.sidebar_width() && pt.y >= tabs_top {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let visible_h = (rc.bottom - app.chrome_height()).max(60);
+                    let visible_h = (rc.bottom - tabs_top).max(60);
                     let total_h = (app.tabs.len() as i32 + 1) * app.scale(36) + app.scale(24);
                     let max_scroll = (total_h - visible_h).max(0);
                     app.vertical_tab_scroll =
@@ -4193,9 +4511,34 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let mut pt = POINT::default();
+                if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    if app.dragging_sidebar || app.is_on_sidebar_resize_edge(pt.x, pt.y) {
+                        if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(cur);
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if app.dragging_sidebar {
+                let logical_w = ((x * 96) / app.dpi.max(96) as i32).clamp(196, 440);
+                {
+                    let mut cfg = app.config.borrow_mut();
+                    cfg.vertical_sidebar_width = logical_w;
+                }
+                app.update_layout();
+                app.repaint();
+                return LRESULT(0);
+            }
             let (hit, _) = app.hit_test(x, y);
             if hit != app.hover_target {
                 app.hover_target = hit;
@@ -4206,7 +4549,21 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if app.is_on_sidebar_resize_edge(x, y) {
+                app.dragging_sidebar = true;
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
             app.on_left_click(x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if app.dragging_sidebar {
+                app.dragging_sidebar = false;
+                let _ = ReleaseCapture();
+                app.config.borrow().save();
+                return LRESULT(0);
+            }
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
