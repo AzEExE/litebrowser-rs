@@ -28,6 +28,14 @@ pub const FILTER_LIST_SOURCES: &[(&str, &str)] = &[
         "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
     ),
     (
+        "adguard-tracking.txt",
+        "https://filters.adtidy.org/extension/ublock/filters/3.txt",
+    ),
+    (
+        "hagezi-light.txt",
+        "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt",
+    ),
+    (
         "urlhaus-malware.txt",
         "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt",
     ),
@@ -216,17 +224,12 @@ impl AdblockService {
 
     pub fn has_downloaded_lists() -> bool {
         let dir = AppConfig::filters_dir();
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("txt") {
-                    if entry.metadata().map(|m| m.len() > 10_000).unwrap_or(false) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        FILTER_LIST_SOURCES.iter().all(|(filename, _)| {
+            dir.join(filename)
+                .metadata()
+                .map(|m| m.len() > 1_000)
+                .unwrap_or(false)
+        })
     }
 
     pub fn is_enabled(&self) -> bool {
