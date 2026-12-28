@@ -177,8 +177,7 @@ pub fn navigate_or_internal(
 ) {
     unsafe {
         if url == "lite://newtab" {
-            let animate = cfg.consume_startup_animation();
-            let html = render_newtab_html(cfg, adblock.total_blocked(), animate);
+            let html = render_newtab_html(cfg, adblock.total_blocked(), true);
             let h = HSTRING::from(html);
             let _ = webview.NavigateToString(&h);
         } else if url == "lite://settings" {
