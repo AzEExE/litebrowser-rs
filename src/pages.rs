@@ -1014,7 +1014,7 @@ pub fn render_downloads_html(cfg: &AppConfig) -> String {
                 };
                 (
                     "badge-ok",
-                    "Completed",
+                    "Downloaded",
                     format!(r#"<div class="sub">{sz} &mdash; {url_esc}</div>"#),
                 )
             }
