@@ -14,18 +14,18 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Profile,
-    ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE,
-    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
-    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2Profile, ICoreWebView2Settings4, ICoreWebView2_13,
+    ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
@@ -51,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, WM_APP,
+    MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_YESNO, WM_APP,
 };
 
 pub const WM_APP_ENV_READY: u32 = WM_APP + 1;
@@ -152,6 +152,14 @@ pub enum WebViewEvent {
         total_bytes: u64,
         received_bytes: u64,
         state: String,
+    },
+    DownloadConfirmRequested {
+        tab_id: u64,
+        site: String,
+        filename: String,
+        path: String,
+        args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
     },
     ControllerReady {
         tab_id: u64,
@@ -464,9 +472,10 @@ pub fn create_tab_webview(
                     &mut token,
                 );
 
-                // Dangerous Executable Download Guard + Custom Downloads UI tracker
+                // Custom Downloads UI tracker + silent in-browser confirmation for executable files
                 if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
                     let events_dl = Rc::clone(&events);
+                    let src_dl = Rc::clone(&cached_source_url);
                     let _ = wv4.add_DownloadStarting(
                         &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                             if let Some(args) = args {
@@ -482,136 +491,49 @@ pub fn create_tab_webview(
                                     .unwrap_or(&path)
                                     .to_string();
                                 let low = path.to_lowercase();
+
+                                // Always suppress WebView2's default white download popup
+                                let _ = args.SetHandled(true);
+
                                 if DANGEROUS_EXTENSIONS.iter().any(|ext| low.ends_with(ext)) {
-                                    let msg = HSTRING::from(format!(
-                                        "Warning: '{}' is an executable or script file that can harm your computer.\n\nAre you sure you want to download it?",
-                                        fname
-                                    ));
-                                    let resp = MessageBoxW(
-                                        hwnd,
-                                        &msg,
-                                        w!("Download Security Warning - LiteBrowser RS"),
-                                        MB_YESNO | MB_ICONWARNING,
-                                    );
-                                    if resp != IDYES {
-                                        let _ = args.SetCancel(true);
+                                    // Defer download cleanly and show our silent in-browser confirmation banner
+                                    if let Ok(deferral) = args.GetDeferral() {
+                                        let site = {
+                                            let s = extract_domain(&src_dl.borrow());
+                                            if s.is_empty() {
+                                                "This website".to_string()
+                                            } else {
+                                                s
+                                            }
+                                        };
+                                        events_dl.borrow_mut().push(
+                                            WebViewEvent::DownloadConfirmRequested {
+                                                tab_id,
+                                                site,
+                                                filename: fname,
+                                                path,
+                                                args: args.clone(),
+                                                deferral,
+                                            },
+                                        );
+                                        let _ = PostMessageW(
+                                            hwnd,
+                                            WM_APP_TAB_UPDATED,
+                                            WPARAM(tab_id as usize),
+                                            LPARAM(0),
+                                        );
                                         return Ok(());
                                     }
                                 }
 
-                                // Suppress default WebView2 download popup in favor of lite://downloads
-                                let _ = args.SetHandled(true);
-
-                                if let Ok(op) = args.DownloadOperation() {
-                                    let dl_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
-                                    let mut uri_ptr = PWSTR::null();
-                                    let dl_url = if op.Uri(&mut uri_ptr).is_ok() {
-                                        take_pwstr(uri_ptr)
-                                    } else {
-                                        String::new()
-                                    };
-                                    let mut total_i: i64 = 0;
-                                    let _ = op.TotalBytesToReceive(&mut total_i);
-                                    let total_u = total_i.max(0) as u64;
-
-                                    events_dl.borrow_mut().push(WebViewEvent::DownloadUpdated {
-                                        id: dl_id,
-                                        filename: fname.clone(),
-                                        path: path.clone(),
-                                        url: dl_url.clone(),
-                                        total_bytes: total_u,
-                                        received_bytes: 0,
-                                        state: "downloading".to_string(),
-                                    });
-                                    let _ = PostMessageW(
-                                        hwnd,
-                                        WM_APP_TAB_UPDATED,
-                                        WPARAM(tab_id as usize),
-                                        LPARAM(0),
-                                    );
-
-                                    let mut dl_tok = std::mem::zeroed();
-                                    let ev_bytes = Rc::clone(&events_dl);
-                                    let fn_b = fname.clone();
-                                    let p_b = path.clone();
-                                    let u_b = dl_url.clone();
-                                    let _ = op.add_BytesReceivedChanged(
-                                        &BytesReceivedChangedEventHandler::create(Box::new(
-                                            move |op_opt, _| {
-                                                if let Some(o) = op_opt {
-                                                    let mut rec_i: i64 = 0;
-                                                    let mut tot_i: i64 = 0;
-                                                    let _ = o.BytesReceived(&mut rec_i);
-                                                    let _ = o.TotalBytesToReceive(&mut tot_i);
-                                                    ev_bytes.borrow_mut().push(
-                                                        WebViewEvent::DownloadUpdated {
-                                                            id: dl_id,
-                                                            filename: fn_b.clone(),
-                                                            path: p_b.clone(),
-                                                            url: u_b.clone(),
-                                                            total_bytes: tot_i.max(0) as u64,
-                                                            received_bytes: rec_i.max(0) as u64,
-                                                            state: "downloading".to_string(),
-                                                        },
-                                                    );
-                                                    let _ = PostMessageW(
-                                                        hwnd,
-                                                        WM_APP_TAB_UPDATED,
-                                                        WPARAM(tab_id as usize),
-                                                        LPARAM(0),
-                                                    );
-                                                }
-                                                Ok(())
-                                            },
-                                        )),
-                                        &mut dl_tok,
-                                    );
-
-                                    let ev_state = Rc::clone(&events_dl);
-                                    let fn_s = fname;
-                                    let p_s = path;
-                                    let u_s = dl_url;
-                                    let _ = op.add_StateChanged(
-                                        &StateChangedEventHandler::create(Box::new(
-                                            move |op_opt, _| {
-                                                if let Some(o) = op_opt {
-                                                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                                                    let _ = o.State(&mut st);
-                                                    let st_str = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                                                        "completed"
-                                                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                                                        "interrupted"
-                                                    } else {
-                                                        "downloading"
-                                                    };
-                                                    let mut rec_i: i64 = 0;
-                                                    let mut tot_i: i64 = 0;
-                                                    let _ = o.BytesReceived(&mut rec_i);
-                                                    let _ = o.TotalBytesToReceive(&mut tot_i);
-                                                    ev_state.borrow_mut().push(
-                                                        WebViewEvent::DownloadUpdated {
-                                                            id: dl_id,
-                                                            filename: fn_s.clone(),
-                                                            path: p_s.clone(),
-                                                            url: u_s.clone(),
-                                                            total_bytes: tot_i.max(0) as u64,
-                                                            received_bytes: rec_i.max(0) as u64,
-                                                            state: st_str.to_string(),
-                                                        },
-                                                    );
-                                                    let _ = PostMessageW(
-                                                        hwnd,
-                                                        WM_APP_TAB_UPDATED,
-                                                        WPARAM(tab_id as usize),
-                                                        LPARAM(0),
-                                                    );
-                                                }
-                                                Ok(())
-                                            },
-                                        )),
-                                        &mut dl_tok,
-                                    );
-                                }
+                                attach_download_tracking(
+                                    hwnd,
+                                    tab_id,
+                                    &args,
+                                    fname,
+                                    path,
+                                    Rc::clone(&events_dl),
+                                );
                             }
                             Ok(())
                         })),
@@ -1216,6 +1138,135 @@ pub fn toggle_tab_mute(webview: &ICoreWebView2) -> bool {
         }
     }
     false
+}
+
+/// Hooks BytesReceivedChanged + StateChanged on an approved download operation
+/// and marks it `"completed"` cleanly as soon as 100% is reached or StateChanged fires.
+pub fn attach_download_tracking(
+    hwnd: HWND,
+    tab_id: u64,
+    args: &ICoreWebView2DownloadStartingEventArgs,
+    fname: String,
+    path: String,
+    events_dl: EventQueue,
+) {
+    unsafe {
+        let Ok(op) = args.DownloadOperation() else {
+            return;
+        };
+        let dl_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+        let mut uri_ptr = PWSTR::null();
+        let dl_url = if op.Uri(&mut uri_ptr).is_ok() {
+            take_pwstr(uri_ptr)
+        } else {
+            String::new()
+        };
+        let mut total_i: i64 = 0;
+        let _ = op.TotalBytesToReceive(&mut total_i);
+        let total_u = total_i.max(0) as u64;
+
+        events_dl.borrow_mut().push(WebViewEvent::DownloadUpdated {
+            id: dl_id,
+            filename: fname.clone(),
+            path: path.clone(),
+            url: dl_url.clone(),
+            total_bytes: total_u,
+            received_bytes: 0,
+            state: "downloading".to_string(),
+        });
+        let _ = PostMessageW(hwnd, WM_APP_TAB_UPDATED, WPARAM(tab_id as usize), LPARAM(0));
+
+        let mut dl_tok = std::mem::zeroed();
+        let ev_bytes = Rc::clone(&events_dl);
+        let fn_b = fname.clone();
+        let p_b = path.clone();
+        let u_b = dl_url.clone();
+        let _ = op.add_BytesReceivedChanged(
+            &BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
+                if let Some(o) = op_opt {
+                    let mut rec_i: i64 = 0;
+                    let mut tot_i: i64 = 0;
+                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                    let _ = o.BytesReceived(&mut rec_i);
+                    let _ = o.TotalBytesToReceive(&mut tot_i);
+                    let _ = o.State(&mut st);
+                    let rec_u = rec_i.max(0) as u64;
+                    let tot_u = tot_i.max(0) as u64;
+                    let st_str = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                        || (tot_u > 0 && rec_u >= tot_u)
+                    {
+                        "completed"
+                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                        "interrupted"
+                    } else {
+                        "downloading"
+                    };
+                    ev_bytes.borrow_mut().push(WebViewEvent::DownloadUpdated {
+                        id: dl_id,
+                        filename: fn_b.clone(),
+                        path: p_b.clone(),
+                        url: u_b.clone(),
+                        total_bytes: tot_u,
+                        received_bytes: rec_u,
+                        state: st_str.to_string(),
+                    });
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_APP_TAB_UPDATED,
+                        WPARAM(tab_id as usize),
+                        LPARAM(0),
+                    );
+                }
+                Ok(())
+            })),
+            &mut dl_tok,
+        );
+
+        let ev_state = Rc::clone(&events_dl);
+        let fn_s = fname;
+        let p_s = path;
+        let u_s = dl_url;
+        let _ = op.add_StateChanged(
+            &StateChangedEventHandler::create(Box::new(move |op_opt, _| {
+                if let Some(o) = op_opt {
+                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                    let _ = o.State(&mut st);
+                    let mut rec_i: i64 = 0;
+                    let mut tot_i: i64 = 0;
+                    let _ = o.BytesReceived(&mut rec_i);
+                    let _ = o.TotalBytesToReceive(&mut tot_i);
+                    let rec_u = rec_i.max(0) as u64;
+                    let tot_u = tot_i.max(0) as u64;
+                    let st_str = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                        || (tot_u > 0 && rec_u >= tot_u)
+                    {
+                        "completed"
+                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                        "interrupted"
+                    } else {
+                        "downloading"
+                    };
+                    ev_state.borrow_mut().push(WebViewEvent::DownloadUpdated {
+                        id: dl_id,
+                        filename: fn_s.clone(),
+                        path: p_s.clone(),
+                        url: u_s.clone(),
+                        total_bytes: tot_u,
+                        received_bytes: rec_u,
+                        state: st_str.to_string(),
+                    });
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_APP_TAB_UPDATED,
+                        WPARAM(tab_id as usize),
+                        LPARAM(0),
+                    );
+                }
+                Ok(())
+            })),
+            &mut dl_tok,
+        );
+    }
 }
 
 pub fn import_netscape_cookies(webview: &ICoreWebView2, cookies: &[NetscapeCookie]) -> usize {
