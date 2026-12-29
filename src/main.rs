@@ -27,7 +27,7 @@ use crate::webview::{
     apply_dark_mode_live, attach_download_tracking, create_tab_webview, import_netscape_cookies,
     init_webview_environment, navigate_or_internal, resume_webview, show_webview,
     soft_sleep_webview, sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute,
-    try_enter_pip_on_leave, try_exit_pip_on_focus, EventQueue, WebViewEvent, SHORTCUT_BACK,
+    try_enter_pip_then_hide, try_exit_pip_on_focus, EventQueue, WebViewEvent, SHORTCUT_BACK,
     SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
     SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
     SHORTCUT_NEW_TAB, SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
@@ -36,7 +36,7 @@ use crate::webview::{
     WM_APP_SHORTCUT, WM_APP_TAB_UPDATED,
 };
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -290,6 +290,7 @@ struct BrowserApp {
 
     tabs: Vec<Tab>,
     active_tab: usize,
+    active_tab_id: Rc<Cell<u64>>,
     next_tab_id: u64,
     closed_tabs: Vec<ClosedTab>,
 
@@ -574,6 +575,7 @@ impl BrowserApp {
             events: Rc::new(RefCell::new(Vec::new())),
             tabs: Vec::new(),
             active_tab: 0,
+            active_tab_id: Rc::new(Cell::new(0)),
             next_tab_id: 1,
             closed_tabs: Vec::new(),
             suppress_omnibox_change: false,
@@ -1079,16 +1081,30 @@ impl BrowserApp {
         let target_url = url.unwrap_or_else(|| self.config.borrow().home_url.clone());
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        self.active_tab_id.set(id);
 
-        for tab in &mut self.tabs {
+        let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
+        let prev_idx = self.active_tab;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == prev_idx {
+                tab.last_active = Instant::now();
+                if auto_pip && tab.state == TabState::Active && !tab.url.starts_with("lite://") {
+                    if let (Some(wv), Some(ctrl)) = (&tab.webview, &tab.controller) {
+                        try_enter_pip_then_hide(
+                            wv,
+                            ctrl.clone(),
+                            tab.id,
+                            Rc::clone(&self.active_tab_id),
+                        );
+                        continue;
+                    }
+                }
+            }
             if let Some(ctrl) = &tab.controller {
                 unsafe {
                     let _ = ctrl.SetIsVisible(false);
                 }
             }
-        }
-        if let Some(cur) = self.tabs.get_mut(self.active_tab) {
-            cur.last_active = Instant::now();
         }
 
         let mut tab = Tab::new(id, target_url.clone());
@@ -1168,12 +1184,22 @@ impl BrowserApp {
         self.hide_popups();
         let prev_idx = self.active_tab;
         let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
+        let new_tab_id = self.tabs[index].id;
+        self.active_tab_id.set(new_tab_id);
+
+        let mut deferred_hide_idx: Option<usize> = None;
         if prev_idx != index {
             if let Some(prev) = self.tabs.get_mut(prev_idx) {
                 prev.last_active = Instant::now();
                 if auto_pip && prev.state == TabState::Active && !prev.url.starts_with("lite://") {
-                    if let Some(wv) = &prev.webview {
-                        try_enter_pip_on_leave(wv);
+                    if let (Some(wv), Some(ctrl)) = (&prev.webview, &prev.controller) {
+                        try_enter_pip_then_hide(
+                            wv,
+                            ctrl.clone(),
+                            prev.id,
+                            Rc::clone(&self.active_tab_id),
+                        );
+                        deferred_hide_idx = Some(prev_idx);
                     }
                 }
             }
@@ -1214,7 +1240,7 @@ impl BrowserApp {
         };
 
         for (i, tab) in self.tabs.iter().enumerate() {
-            if i != index {
+            if i != index && Some(i) != deferred_hide_idx {
                 if let Some(ctrl) = &tab.controller {
                     unsafe {
                         let _ = ctrl.SetIsVisible(false);
