@@ -1136,17 +1136,32 @@ pub fn try_enter_pip_then_hide(
 }
 
 /// Smoothly returns a PiP video back into its tab when the user switches back to that tab.
+/// Checks both the top document and any same-origin iframes via CDP `Runtime.evaluate`.
 pub fn try_exit_pip_on_focus(webview: &ICoreWebView2) {
-    const EXIT_PIP_JS: &str = r#"(function(){
-        try {
-            if (document.pictureInPictureElement) {
-                document.exitPictureInPicture().catch(()=>{});
-            }
-        } catch(_) {}
+    const EXIT_PIP_EXPR: &str = r#"(function(){
+        function exitInDoc(doc) {
+            try {
+                if (doc.pictureInPictureElement) {
+                    doc.exitPictureInPicture().catch(()=>{});
+                }
+                doc.querySelectorAll('iframe').forEach(f => {
+                    try { if (f.contentDocument) exitInDoc(f.contentDocument); } catch(_) {}
+                });
+            } catch(_) {}
+        }
+        exitInDoc(document);
     })()"#;
+    let params = serde_json::json!({
+        "expression": EXIT_PIP_EXPR,
+        "userGesture": true,
+        "awaitPromise": false
+    })
+    .to_string();
+    let method = HSTRING::from("Runtime.evaluate");
+    let params_h = HSTRING::from(params);
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
     unsafe {
-        let js = HSTRING::from(EXIT_PIP_JS);
-        let _ = webview.ExecuteScript(&js, None);
+        let _ = webview.CallDevToolsProtocolMethod(&method, &params_h, &handler);
     }
 }
 
