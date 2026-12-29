@@ -1218,7 +1218,7 @@ impl BrowserApp {
                     if let Some(ctrl) = &tab.controller {
                         show_webview(ctrl, bounds, true);
                     }
-                    if auto_pip && prev_idx != index {
+                    if prev_idx != index {
                         if let Some(wv) = &tab.webview {
                             try_exit_pip_on_focus(wv);
                         }
@@ -1228,6 +1228,9 @@ impl BrowserApp {
                 TabState::SoftSlept => {
                     if let (Some(wv), Some(ctrl)) = (&tab.webview, &tab.controller) {
                         resume_webview(wv, ctrl, bounds);
+                        if prev_idx != index {
+                            try_exit_pip_on_focus(wv);
+                        }
                     }
                     tab.state = TabState::Active;
                     None
