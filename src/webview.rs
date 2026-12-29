@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Profile, ICoreWebView2Settings4, ICoreWebView2_13,
+    ICoreWebView2Environment10, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile,
+    ICoreWebView2Settings4, ICoreWebView2_13,
     ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
@@ -50,9 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT,
     VK_SHIFT, VK_TAB,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_YESNO, WM_APP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_ENV_READY: u32 = WM_APP + 1;
 pub const WM_APP_TAB_UPDATED: u32 = WM_APP + 2;
@@ -159,6 +158,14 @@ pub enum WebViewEvent {
         filename: String,
         path: String,
         args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
+    },
+    PermissionConfirmRequested {
+        site: String,
+        domain: String,
+        kind_name: String,
+        is_private: bool,
+        args: ICoreWebView2PermissionRequestedEventArgs,
         deferral: ICoreWebView2Deferral,
     },
     ControllerReady {
@@ -421,7 +428,9 @@ pub fn create_tab_webview(
                 );
 
                 // Native Per-Site Permission Manager (Camera, Mic, Location, Clipboard, Notifications)
+                // Uses silent in-browser custom dark banner via ICoreWebView2Deferral (zero MessageBoxW popups!)
                 let cfg_perm = Rc::clone(&config_ref);
+                let events_perm = Rc::clone(&events);
                 let _ = webview.add_PermissionRequested(
                     &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else {
@@ -435,38 +444,38 @@ pub fn create_tab_webview(
                         };
                         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                         let _ = args.PermissionKind(&mut kind);
-                        let kind_name = permission_kind_label(kind);
+                        let kind_name = permission_kind_label(kind).to_string();
                         let dom = extract_domain(&uri);
                         let key = format!("{}|{}", dom, kind_name);
 
                         let existing = cfg_perm.borrow().site_permissions.get(&key).copied();
-                        let allow = if let Some(saved) = existing {
-                            saved
-                        } else {
-                            let prompt = HSTRING::from(format!(
-                                "{} wants to access your {}.\n\nAllow this site?",
-                                if dom.is_empty() { &uri } else { &dom },
-                                kind_name
-                            ));
-                            let resp = MessageBoxW(
+                        if let Some(saved) = existing {
+                            let _ = args.SetState(if saved {
+                                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                            } else {
+                                COREWEBVIEW2_PERMISSION_STATE_DENY
+                            });
+                        } else if let Ok(deferral) = args.GetDeferral() {
+                            let site = if dom.is_empty() { uri } else { dom.clone() };
+                            events_perm
+                                .borrow_mut()
+                                .push(WebViewEvent::PermissionConfirmRequested {
+                                    site,
+                                    domain: dom,
+                                    kind_name,
+                                    is_private,
+                                    args,
+                                    deferral,
+                                });
+                            let _ = PostMessageW(
                                 hwnd,
-                                &prompt,
-                                w!("Site Permission Request - LiteBrowser RS"),
-                                MB_YESNO | MB_ICONQUESTION,
+                                WM_APP_TAB_UPDATED,
+                                WPARAM(tab_id as usize),
+                                LPARAM(0),
                             );
-                            let granted = resp == IDYES;
-                            if !is_private && !dom.is_empty() {
-                                let mut cfg = cfg_perm.borrow_mut();
-                                cfg.site_permissions.insert(key, granted);
-                                cfg.save();
-                            }
-                            granted
-                        };
-                        let _ = args.SetState(if allow {
-                            COREWEBVIEW2_PERMISSION_STATE_ALLOW
                         } else {
-                            COREWEBVIEW2_PERMISSION_STATE_DENY
-                        });
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        }
                         Ok(())
                     })),
                     &mut token,

@@ -6,6 +6,11 @@
 - **`Tab` Key Autocomplete & `Ctrl+E` Shortcut:** Press `Tab` while navigating suggestions with the arrow keys to complete the highlighted search phrase or URL directly into the address bar; press `Ctrl+E` (alongside `Ctrl+L`) from anywhere to focus and select the address bar.
 - **URL Deduplication:** Pasting or navigating to the same URL multiple times no longer creates stacked duplicate entries in history or address bar suggestions.
 
-### Auto Picture-in-Picture
+### Auto Picture-in-Picture & Taskbar Integration
 - **Fixed Auto-PiP on Tab Switch & New Tab:** Awaits `requestPictureInPicture()` before hiding the previous tab so Auto-PiP triggers reliably when switching tabs or opening a new tab (`Ctrl+T` / `+`).
 - **Auto-Dock Back on Return:** Returning to the tab that spawned Picture-in-Picture automatically exits PiP and docks the video back into its original player on the page (including same-origin iframes).
+- **Grouped Under LiteBrowser RS in Taskbar:** WebView2 Picture-in-Picture windows are now tagged with LiteBrowser RS's `AppUserModelID` and browser icon so Windows 11 groups them as a 2nd active window under **LiteBrowser RS** instead of a separate `"Microsoft Edge WebView2"` taskbar entry.
+
+### Silent Native UI Notifications
+- **Custom In-Browser Permission & Save-Password Banners:** Replaced all remaining Windows `MessageBoxW` dialogs (Camera, Microphone, Location, Notifications, Clipboard, and Save Password prompts) with the silent, non-blocking dark in-browser banner.
+- **Download-Finished Dot & Shake:** The Downloads icon now plays a brief damped shake animation when a file finishes downloading and shows a green completion dot until opened.

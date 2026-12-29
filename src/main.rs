@@ -8,6 +8,7 @@ mod favicon;
 mod importer;
 mod memory;
 mod pages;
+mod pip_group;
 mod suggest;
 mod tabs;
 mod vault;
@@ -22,6 +23,9 @@ use crate::importer::{
     import_html_bookmarks, import_passwords_csv, parse_netscape_cookies, pick_open_file,
 };
 use crate::memory::{disable_eco_qos, sample_memory_stats, MemoryStats};
+use crate::pip_group::{
+    adopt_pip_windows, apply_app_identity_to_window, init_app_user_model_id,
+};
 use crate::suggest::{spawn_search_suggest, RemoteSuggestResult};
 use crate::tabs::{ClosedTab, Tab, TabState};
 use crate::vault::PasswordVault;
@@ -45,6 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
+    ICoreWebView2PermissionRequestedEventArgs, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_DENY,
 };
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
@@ -79,13 +85,13 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsZoomed, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, MoveWindow,
+    GetWindowTextW, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow,
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
     EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IDYES, IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
+    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT,
+    LBS_NOTIFY, LR_DEFAULTCOLOR, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
     SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
     WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
@@ -126,6 +132,8 @@ const RI_VOLUME_MUTE: &str = "\u{F29E}";
 const RI_VOLUME_UP: &str = "\u{F2A2}";
 
 const TIMER_TAB_SLEEP: usize = 2;
+const TIMER_PIP_ADOPT: usize = 3;
+const TIMER_DL_SHAKE: usize = 4;
 
 const WM_APP_OMNIBOX_ENTER: u32 = WM_APP + 20;
 const WM_APP_FIND_ENTER: u32 = WM_APP + 21;
@@ -237,6 +245,10 @@ enum HitTarget {
     BannerDontAskAgain,
     BannerAllowDownload,
     BannerCancelDownload,
+    BannerAllowPermission,
+    BannerDenyPermission,
+    BannerSavePassword,
+    BannerDismissPassword,
 }
 
 struct PendingDownload {
@@ -246,6 +258,23 @@ struct PendingDownload {
     path: String,
     args: ICoreWebView2DownloadStartingEventArgs,
     deferral: ICoreWebView2Deferral,
+}
+
+struct PendingPermission {
+    site: String,
+    domain: String,
+    kind_name: String,
+    is_private: bool,
+    args: ICoreWebView2PermissionRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+struct PendingPassword {
+    domain: String,
+    title: String,
+    url: String,
+    username: String,
+    password: String,
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +359,14 @@ struct BrowserApp {
     dragging_sidebar: bool,
     show_vertical_tabs_banner: bool,
     pending_download: Option<PendingDownload>,
+    pending_permission: Option<PendingPermission>,
+    pending_password: Option<PendingPassword>,
+    icon_big_raw: isize,
+    icon_small_raw: isize,
+    adopted_pip_hwnds: std::collections::HashSet<isize>,
+    pip_adopt_ticks: u8,
+    download_unread_dot: bool,
+    download_shake_start: Option<Instant>,
     last_mouse_pos: POINT,
     near_tab_idx: Option<usize>,
 }
@@ -560,6 +597,16 @@ impl BrowserApp {
             });
         }
 
+        let (icon_big_raw, icon_small_raw) = unsafe {
+            let big = LoadImageW(hinst, PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0);
+            let sm = LoadImageW(hinst, PCWSTR(1 as _), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0);
+            (big, sm)
+        };
+
         let mut app = Box::new(Self {
             hwnd,
             omnibox,
@@ -608,6 +655,14 @@ impl BrowserApp {
             dragging_sidebar: false,
             show_vertical_tabs_banner: false,
             pending_download: None,
+            pending_permission: None,
+            pending_password: None,
+            icon_big_raw,
+            icon_small_raw,
+            adopted_pip_hwnds: std::collections::HashSet::new(),
+            pip_adopt_ticks: 0,
+            download_unread_dot: false,
+            download_shake_start: None,
             last_mouse_pos: POINT { x: -1000, y: -1000 },
             near_tab_idx: None,
         });
@@ -655,11 +710,38 @@ impl BrowserApp {
 
     fn banner_height(&self) -> i32 {
         if self.pending_download.is_some()
+            || self.pending_permission.is_some()
+            || self.pending_password.is_some()
             || (self.show_vertical_tabs_banner && !self.config.borrow().vertical_tabs)
         {
             self.scale(34)
         } else {
             0
+        }
+    }
+
+    fn schedule_pip_adoption(&mut self) {
+        self.pip_adopt_ticks = 12;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_PIP_ADOPT, 250, None);
+        }
+    }
+
+    fn tick_pip_adoption(&mut self) {
+        let pid = self.webview_browser_pid.load(Ordering::Relaxed);
+        let adopted = adopt_pip_windows(
+            pid,
+            self.icon_big_raw,
+            self.icon_small_raw,
+            &mut self.adopted_pip_hwnds,
+        );
+        if adopted || self.pip_adopt_ticks <= 1 {
+            self.pip_adopt_ticks = 0;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_PIP_ADOPT);
+            }
+        } else {
+            self.pip_adopt_ticks -= 1;
         }
     }
 
@@ -1357,6 +1439,7 @@ impl BrowserApp {
     }
 
     fn open_downloads_tab(&mut self) {
+        self.download_unread_dot = false;
         if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
             self.switch_to_tab(idx);
             self.refresh_internal_tab(idx);
@@ -1440,6 +1523,7 @@ impl BrowserApp {
 
         let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
         let prev_idx = self.active_tab;
+        let mut pip_triggered = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i == prev_idx {
                 tab.last_active = Instant::now();
@@ -1451,6 +1535,7 @@ impl BrowserApp {
                             tab.id,
                             Rc::clone(&self.active_tab_id),
                         );
+                        pip_triggered = true;
                         continue;
                     }
                 }
@@ -1460,6 +1545,9 @@ impl BrowserApp {
                     let _ = ctrl.SetIsVisible(false);
                 }
             }
+        }
+        if pip_triggered {
+            self.schedule_pip_adoption();
         }
 
         let mut tab = Tab::new(id, target_url.clone());
@@ -1560,6 +1648,10 @@ impl BrowserApp {
             }
         } else if let Some(prev) = self.tabs.get_mut(prev_idx) {
             prev.last_active = Instant::now();
+        }
+
+        if deferred_hide_idx.is_some() {
+            self.schedule_pip_adoption();
         }
 
         self.active_tab = index;
@@ -2068,25 +2160,15 @@ impl BrowserApp {
             let password = val.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if url.starts_with("https://") && !password.is_empty() {
                 let dom = extract_domain(&url);
-                let prompt = HSTRING::from(format!(
-                    "Save login for {} ({}) to your DPAPI-encrypted vault?",
-                    dom,
-                    if username.is_empty() { "no username" } else { &username }
-                ));
-                let resp = unsafe {
-                    MessageBoxW(
-                        self.hwnd,
-                        &prompt,
-                        w!("Save Password - LiteBrowser RS"),
-                        MB_YESNO | MB_ICONQUESTION,
-                    )
-                };
-                if resp == IDYES {
-                    self.vault
-                        .borrow_mut()
-                        .add_or_update(title, url, username, password);
-                    self.set_toast("Saved login to vault");
-                }
+                self.pending_password = Some(PendingPassword {
+                    domain: if dom.is_empty() { url.clone() } else { dom },
+                    title,
+                    url,
+                    username,
+                    password,
+                });
+                self.update_layout();
+                self.repaint();
             }
             return;
         }
@@ -2579,6 +2661,9 @@ impl BrowserApp {
                         tab.is_muted = muted;
                         need_repaint = true;
                     }
+                    if playing {
+                        self.schedule_pip_adoption();
+                    }
                 }
                 WebViewEvent::FaviconReady {
                     tab_id,
@@ -2656,6 +2741,11 @@ impl BrowserApp {
                         }
                     }
                     if became_completed {
+                        self.download_unread_dot = true;
+                        self.download_shake_start = Some(Instant::now());
+                        unsafe {
+                            let _ = SetTimer(self.hwnd, TIMER_DL_SHAKE, 16, None);
+                        }
                         self.set_toast(format!("Downloaded {}", truncate_str(&filename, 18)));
                     } else if is_new {
                         self.set_toast(format!("Downloading {}", truncate_str(&filename, 18)));
@@ -2687,6 +2777,31 @@ impl BrowserApp {
                         site,
                         filename,
                         path,
+                        args,
+                        deferral,
+                    });
+                    self.update_layout();
+                    need_repaint = true;
+                }
+                WebViewEvent::PermissionConfirmRequested {
+                    site,
+                    domain,
+                    kind_name,
+                    is_private,
+                    args,
+                    deferral,
+                } => {
+                    if let Some(old) = self.pending_permission.take() {
+                        unsafe {
+                            let _ = old.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                            let _ = old.deferral.Complete();
+                        }
+                    }
+                    self.pending_permission = Some(PendingPermission {
+                        site,
+                        domain,
+                        kind_name,
+                        is_private,
                         args,
                         deferral,
                     });
@@ -3311,6 +3426,8 @@ impl BrowserApp {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
+        self.download_unread_dot = false;
+        self.repaint();
         self.active_menu_target = Some(HitTarget::Downloads);
         let cmd = show_dark_menu(
             self.hwnd,
@@ -3538,6 +3655,52 @@ impl BrowserApp {
                     self.update_layout();
                     self.set_toast("Download blocked");
                 }
+            }
+            HitTarget::BannerAllowPermission => {
+                if let Some(pp) = self.pending_permission.take() {
+                    if !pp.is_private && !pp.domain.is_empty() {
+                        let key = format!("{}|{}", pp.domain, pp.kind_name);
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.site_permissions.insert(key, true);
+                        cfg.save();
+                    }
+                    unsafe {
+                        let _ = pp.args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                        let _ = pp.deferral.Complete();
+                    }
+                    self.update_layout();
+                    self.set_toast(format!("Allowed {}", pp.kind_name));
+                }
+            }
+            HitTarget::BannerDenyPermission => {
+                if let Some(pp) = self.pending_permission.take() {
+                    if !pp.is_private && !pp.domain.is_empty() {
+                        let key = format!("{}|{}", pp.domain, pp.kind_name);
+                        let mut cfg = self.config.borrow_mut();
+                        cfg.site_permissions.insert(key, false);
+                        cfg.save();
+                    }
+                    unsafe {
+                        let _ = pp.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        let _ = pp.deferral.Complete();
+                    }
+                    self.update_layout();
+                    self.set_toast(format!("Blocked {}", pp.kind_name));
+                }
+            }
+            HitTarget::BannerSavePassword => {
+                if let Some(pw) = self.pending_password.take() {
+                    self.vault
+                        .borrow_mut()
+                        .add_or_update(pw.title, pw.url, pw.username, pw.password);
+                    self.update_layout();
+                    self.set_toast("Saved login to vault");
+                }
+            }
+            HitTarget::BannerDismissPassword => {
+                self.pending_password = None;
+                self.update_layout();
+                self.repaint();
             }
             HitTarget::None => {}
         }
@@ -4166,15 +4329,7 @@ impl BrowserApp {
                 .iter()
                 .any(|d| d.state == "downloading");
             let dl_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
-            self.draw_icon_button(
-                mem_dc,
-                dl_r,
-                RI_ARROW_DOWN,
-                HitTarget::Downloads,
-                true,
-                if has_active_dl { Some(COL_ACCENT_DARK) } else { None },
-                Some(COL_TEXT),
-            );
+            self.draw_downloads_button(mem_dc, dl_r, has_active_dl);
             rx += btn_sq + gap;
 
             // Hamburger menu
@@ -4322,6 +4477,153 @@ impl BrowserApp {
                     self.hit_rects.push(ButtonRect {
                         target: HitTarget::BannerCancelDownload,
                         rect: block_r,
+                    });
+                } else if let Some(pp) = &self.pending_permission {
+                    let block_w = self.scale(72);
+                    let allow_w = self.scale(84);
+                    let block_r = RECT {
+                        left: w - pad - block_w,
+                        top: by,
+                        right: w - pad,
+                        bottom: by + bh,
+                    };
+                    let allow_r = RECT {
+                        left: block_r.left - bgap - allow_w,
+                        top: by,
+                        right: block_r.left - bgap,
+                        bottom: by + bh,
+                    };
+                    let msg = format!(
+                        "{} wants to access your {} — allow this site?",
+                        pp.site, pp.kind_name
+                    );
+                    let msg_r = RECT {
+                        left: sb_x0 + self.scale(12),
+                        top: cur_y,
+                        right: (allow_r.left - self.scale(10)).max(sb_x0 + self.scale(80)),
+                        bottom: cur_y + ban_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        &msg,
+                        msg_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    let allow_bg = if self.hover_target == HitTarget::BannerAllowPermission {
+                        rgb(38, 166, 112)
+                    } else {
+                        COL_ACCENT_ADBLOCK
+                    };
+                    draw_rounded_pill(mem_dc, allow_r, allow_bg, allow_bg, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Allow",
+                        allow_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerAllowPermission,
+                        rect: allow_r,
+                    });
+
+                    let block_bg = if self.hover_target == HitTarget::BannerDenyPermission {
+                        COL_CLOSE_HOVER
+                    } else {
+                        COL_PILL_BG
+                    };
+                    draw_rounded_pill(mem_dc, block_r, block_bg, COL_BORDER, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Block",
+                        block_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerDenyPermission,
+                        rect: block_r,
+                    });
+                } else if let Some(pw) = &self.pending_password {
+                    let dismiss_w = self.scale(82);
+                    let save_w = self.scale(84);
+                    let dismiss_r = RECT {
+                        left: w - pad - dismiss_w,
+                        top: by,
+                        right: w - pad,
+                        bottom: by + bh,
+                    };
+                    let save_r = RECT {
+                        left: dismiss_r.left - bgap - save_w,
+                        top: by,
+                        right: dismiss_r.left - bgap,
+                        bottom: by + bh,
+                    };
+                    let user_lbl = if pw.username.is_empty() {
+                        "no username"
+                    } else {
+                        pw.username.as_str()
+                    };
+                    let msg = format!(
+                        "Save login for {} ({}) to your encrypted vault?",
+                        pw.domain, user_lbl
+                    );
+                    let msg_r = RECT {
+                        left: sb_x0 + self.scale(12),
+                        top: cur_y,
+                        right: (save_r.left - self.scale(10)).max(sb_x0 + self.scale(80)),
+                        bottom: cur_y + ban_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        &msg,
+                        msg_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    let save_bg = if self.hover_target == HitTarget::BannerSavePassword {
+                        rgb(124, 98, 244)
+                    } else {
+                        COL_ACCENT_DARK
+                    };
+                    draw_rounded_pill(mem_dc, save_r, save_bg, save_bg, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Save",
+                        save_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerSavePassword,
+                        rect: save_r,
+                    });
+
+                    let dismiss_bg = if self.hover_target == HitTarget::BannerDismissPassword {
+                        COL_TAB_HOVER
+                    } else {
+                        COL_PILL_BG
+                    };
+                    draw_rounded_pill(mem_dc, dismiss_r, dismiss_bg, COL_BORDER, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Not now",
+                        dismiss_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerDismissPassword,
+                        rect: dismiss_r,
                     });
                 } else {
                 let dont_w = self.scale(158);
@@ -4566,15 +4868,7 @@ impl BrowserApp {
                     None,
                     Some(if bookmarked { rgb(245, 200, 76) } else { COL_TEXT }),
                 );
-                self.draw_icon_button(
-                    sb_dc,
-                    dl_r,
-                    RI_ARROW_DOWN,
-                    HitTarget::Downloads,
-                    true,
-                    if has_active_dl { Some(COL_ACCENT_DARK) } else { None },
-                    Some(COL_TEXT),
-                );
+                self.draw_downloads_button(sb_dc, dl_r, has_active_dl);
                 self.draw_icon_button(sb_dc, menu_r, RI_MENU, HitTarget::Menu, true, None, None);
 
                 // Row 2: Search Engine button + Omnibox pill (native EDIT floats inside)
@@ -4883,6 +5177,71 @@ impl BrowserApp {
         self.hit_rects.push(ButtonRect { target, rect });
     }
 
+    unsafe fn draw_downloads_button(&mut self, hdc: HDC, rect: RECT, has_active_dl: bool) {
+        let hovered = self.hover_target == HitTarget::Downloads;
+        let base_bg = if has_active_dl {
+            Some(COL_ACCENT_DARK)
+        } else {
+            None
+        };
+        let bg = if hovered {
+            if let Some(b) = base_bg {
+                brighten(b, 18)
+            } else {
+                COL_TAB_HOVER
+            }
+        } else {
+            base_bg.unwrap_or(COL_NAV_BG)
+        };
+        if hovered || base_bg.is_some() {
+            draw_rounded_pill(hdc, rect, bg, bg, self.scale(7));
+        }
+
+        // Brief damped shake animation when a download completes (480ms, 0% idle CPU)
+        let dx = if let Some(t0) = self.download_shake_start {
+            let secs = t0.elapsed().as_secs_f32();
+            if secs < 0.48 {
+                let decay = 1.0 - (secs / 0.48);
+                ((secs * 40.0).sin() * decay * self.scale(3) as f32).round() as i32
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let glyph_rc = RECT {
+            left: rect.left + dx,
+            top: rect.top,
+            right: rect.right + dx,
+            bottom: rect.bottom,
+        };
+        draw_text(
+            hdc,
+            RI_ARROW_DOWN,
+            glyph_rc,
+            self.font_icon,
+            COL_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Crisp emerald notification dot in top-right corner until opened
+        if self.download_unread_dot && !has_active_dl {
+            let d = self.scale(7).max(6);
+            let dot_r = RECT {
+                left: rect.right - d - self.scale(2),
+                top: rect.top + self.scale(2),
+                right: rect.right - self.scale(2),
+                bottom: rect.top + self.scale(2) + d,
+            };
+            draw_rounded_pill(hdc, dot_r, rgb(46, 213, 128), COL_NAV_BG, d);
+        }
+
+        self.hit_rects.push(ButtonRect {
+            target: HitTarget::Downloads,
+            rect,
+        });
+    }
+
     unsafe fn draw_text_button(
         &mut self,
         hdc: HDC,
@@ -4939,6 +5298,18 @@ impl BrowserApp {
 impl Drop for BrowserApp {
     fn drop(&mut self) {
         self.ram_stop.store(true, Ordering::Relaxed);
+        if let Some(pd) = self.pending_download.take() {
+            unsafe {
+                let _ = pd.args.SetCancel(true);
+                let _ = pd.deferral.Complete();
+            }
+        }
+        if let Some(pp) = self.pending_permission.take() {
+            unsafe {
+                let _ = pp.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                let _ = pp.deferral.Complete();
+            }
+        }
         // Save session tabs for Lazy Session Restore + adblock stats
         {
             let mut cfg = self.config.borrow_mut();
@@ -4990,6 +5361,7 @@ fn brighten(col: COLORREF, delta: u8) -> COLORREF {
 
 fn main() {
     disable_eco_qos();
+    init_app_user_model_id();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -5065,6 +5437,7 @@ fn main() {
         if let Ok(sm_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) {
             SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(sm_ico.0 as isize));
         }
+        apply_app_identity_to_window(hwnd);
 
         let dark_mode: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -5379,6 +5752,27 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_TAB_SLEEP {
                 app.check_auto_sleep();
+                if app.tabs.iter().any(|t| t.is_playing_audio) {
+                    let pid = app.webview_browser_pid.load(Ordering::Relaxed);
+                    let _ = adopt_pip_windows(
+                        pid,
+                        app.icon_big_raw,
+                        app.icon_small_raw,
+                        &mut app.adopted_pip_hwnds,
+                    );
+                }
+            } else if wparam.0 == TIMER_PIP_ADOPT {
+                app.tick_pip_adoption();
+            } else if wparam.0 == TIMER_DL_SHAKE {
+                let done = app
+                    .download_shake_start
+                    .map(|t| t.elapsed() >= Duration::from_millis(480))
+                    .unwrap_or(true);
+                if done {
+                    app.download_shake_start = None;
+                    let _ = KillTimer(hwnd, TIMER_DL_SHAKE);
+                }
+                app.repaint();
             }
             LRESULT(0)
         }
