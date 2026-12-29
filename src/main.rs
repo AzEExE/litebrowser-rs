@@ -4844,7 +4844,19 @@ unsafe extern "system" fn wnd_proc(
                 if code == EN_CHANGE {
                     app.update_omnibox_suggestions();
                 } else if code == EN_KILLFOCUS {
-                    let _ = ShowWindow(app.suggest_popup, SW_HIDE);
+                    // Don't hide the suggestion popup if the user just clicked inside it!
+                    let mut pt = POINT::default();
+                    let mut prc = RECT::default();
+                    let clicked_popup =
+                        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                            && GetWindowRect(app.suggest_popup, &mut prc).is_ok()
+                            && pt.x >= prc.left
+                            && pt.x <= prc.right
+                            && pt.y >= prc.top
+                            && pt.y <= prc.bottom;
+                    if !clicked_popup {
+                        let _ = ShowWindow(app.suggest_popup, SW_HIDE);
+                    }
                 }
             }
             LRESULT(0)
