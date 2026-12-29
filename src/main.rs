@@ -24,14 +24,13 @@ use crate::memory::{disable_eco_qos, sample_memory_stats, MemoryStats};
 use crate::tabs::{ClosedTab, Tab, TabState};
 use crate::vault::PasswordVault;
 use crate::webview::{
-    apply_dark_mode_live, create_tab_webview, import_netscape_cookies, init_webview_environment,
-    navigate_or_internal, resume_webview, show_webview, soft_sleep_webview,
-    sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute, try_enter_pip_on_leave,
-    try_exit_pip_on_focus, EventQueue, WebViewEvent,
-    SHORTCUT_BACK, SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
+    apply_dark_mode_live, attach_download_tracking, create_tab_webview, import_netscape_cookies,
+    init_webview_environment, navigate_or_internal, resume_webview, show_webview,
+    soft_sleep_webview, sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute,
+    try_enter_pip_on_leave, try_exit_pip_on_focus, EventQueue, WebViewEvent, SHORTCUT_BACK,
+    SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
     SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
-    SHORTCUT_NEW_TAB,
-    SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
+    SHORTCUT_NEW_TAB, SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
     SHORTCUT_REOPEN_TAB, SHORTCUT_TOGGLE_BOOKMARKS, SHORTCUT_ZOOM_IN, SHORTCUT_ZOOM_OUT,
     SHORTCUT_ZOOM_RESET, WM_APP_ADBLOCK_UPDATED, WM_APP_ENV_READY, WM_APP_NEW_TAB_URL,
     WM_APP_SHORTCUT, WM_APP_TAB_UPDATED,
@@ -42,7 +41,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
+};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -181,6 +182,7 @@ const CMD_TAB_MUTE: u32 = 1106;
 const CMD_SEARCH_ENGINE_BASE: u32 = 2000;
 const CMD_BOOKMARK_BASE: u32 = 3000;
 const CMD_HISTORY_BASE: u32 = 4000;
+const CMD_DL_OPEN_BASE: u32 = 5000;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -219,6 +221,7 @@ enum HitTarget {
     DarkMode,
     Adblock,
     BookmarkStar,
+    Downloads,
     Menu,
     BookmarkItem(usize),
     FindPrev,
@@ -227,6 +230,17 @@ enum HitTarget {
     BannerEnableVertical,
     BannerDismiss,
     BannerDontAskAgain,
+    BannerAllowDownload,
+    BannerCancelDownload,
+}
+
+struct PendingDownload {
+    tab_id: u64,
+    site: String,
+    filename: String,
+    path: String,
+    args: ICoreWebView2DownloadStartingEventArgs,
+    deferral: ICoreWebView2Deferral,
 }
 
 #[derive(Clone, Copy)]
@@ -292,10 +306,12 @@ struct BrowserApp {
 
     hover_target: HitTarget,
     hit_rects: Vec<ButtonRect>,
+    active_menu_target: Option<HitTarget>,
     last_menu_dismiss: Option<(HitTarget, Instant)>,
     vertical_tab_scroll: i32,
     dragging_sidebar: bool,
     show_vertical_tabs_banner: bool,
+    pending_download: Option<PendingDownload>,
     last_mouse_pos: POINT,
     near_tab_idx: Option<usize>,
 }
@@ -571,10 +587,12 @@ impl BrowserApp {
             status_toast: None,
             hover_target: HitTarget::None,
             hit_rects: Vec::new(),
+            active_menu_target: None,
             last_menu_dismiss: None,
             vertical_tab_scroll: 0,
             dragging_sidebar: false,
             show_vertical_tabs_banner: false,
+            pending_download: None,
             last_mouse_pos: POINT { x: -1000, y: -1000 },
             near_tab_idx: None,
         });
@@ -621,7 +639,9 @@ impl BrowserApp {
     }
 
     fn banner_height(&self) -> i32 {
-        if self.show_vertical_tabs_banner && !self.config.borrow().vertical_tabs {
+        if self.pending_download.is_some()
+            || (self.show_vertical_tabs_banner && !self.config.borrow().vertical_tabs)
+        {
             self.scale(34)
         } else {
             0
@@ -2203,15 +2223,33 @@ impl BrowserApp {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
+                    let effective_state = if state == "downloading"
+                        && total_bytes > 0
+                        && received_bytes >= total_bytes
+                    {
+                        "completed".to_string()
+                    } else {
+                        state
+                    };
                     let mut is_new = false;
+                    let mut became_completed = false;
                     {
                         let mut cfg = self.config.borrow_mut();
                         if let Some(existing) = cfg.downloads.iter_mut().find(|d| d.id == id) {
                             existing.total_bytes = total_bytes;
                             existing.received_bytes = received_bytes;
-                            existing.state = state.clone();
+                            // Never downgrade an already-completed download back to "downloading"
+                            if existing.state != "completed" {
+                                if effective_state == "completed" {
+                                    became_completed = true;
+                                }
+                                existing.state = effective_state.clone();
+                            }
                         } else {
                             is_new = true;
+                            if effective_state == "completed" {
+                                became_completed = true;
+                            }
                             cfg.downloads.insert(
                                 0,
                                 DownloadRecord {
@@ -2221,7 +2259,7 @@ impl BrowserApp {
                                     url,
                                     total_bytes,
                                     received_bytes,
-                                    state: state.clone(),
+                                    state: effective_state.clone(),
                                     timestamp: now,
                                 },
                             );
@@ -2229,20 +2267,47 @@ impl BrowserApp {
                                 cfg.downloads.truncate(100);
                             }
                         }
-                        if state != "downloading" || is_new {
+                        if became_completed || effective_state != "downloading" || is_new {
                             cfg.save();
                         }
                     }
-                    if is_new {
+                    if became_completed {
+                        self.set_toast(format!("Downloaded {}", truncate_str(&filename, 18)));
+                    } else if is_new {
                         self.set_toast(format!("Downloading {}", truncate_str(&filename, 18)));
-                    } else if state == "completed" {
-                        self.set_toast(format!("Saved {}", truncate_str(&filename, 20)));
-                    } else if state == "interrupted" {
+                    } else if effective_state == "interrupted" {
                         self.set_toast("Download interrupted");
                     }
                     if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
                         self.refresh_internal_tab(idx);
                     }
+                    need_repaint = true;
+                }
+                WebViewEvent::DownloadConfirmRequested {
+                    tab_id,
+                    site,
+                    filename,
+                    path,
+                    args,
+                    deferral,
+                } => {
+                    // Cancel any previous unanswered prompt cleanly before showing the new one
+                    if let Some(old) = self.pending_download.take() {
+                        unsafe {
+                            let _ = old.args.SetCancel(true);
+                            let _ = old.deferral.Complete();
+                        }
+                    }
+                    self.pending_download = Some(PendingDownload {
+                        tab_id,
+                        site,
+                        filename,
+                        path,
+                        args,
+                        deferral,
+                    });
+                    self.update_layout();
+                    need_repaint = true;
                 }
                 WebViewEvent::OpenNewTab { url } => {
                     self.open_new_tab(Some(url), false);
@@ -2285,8 +2350,8 @@ impl BrowserApp {
         let se_w = self.scale(48);
 
         let left_end = pad + btn_sq * 3 + gap * 3 + se_w + gap;
-        // Right controls: [Reader] [Dark] [Ad] [Star] [Menu], all btn_sq × btn_sq
-        let right_total = btn_sq * 5 + gap * 4 + pad;
+        // Right controls: [Reader] [Dark] [Ad] [Star] [Downloads] [Menu], all btn_sq × btn_sq
+        let right_total = btn_sq * 6 + gap * 5 + pad;
         let right_start = (w - right_total - gap).max(left_end + self.scale(100));
         (left_end, right_start)
     }
@@ -2546,6 +2611,7 @@ impl BrowserApp {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
+        self.active_menu_target = Some(HitTarget::SearchEngine);
         let cmd_id = show_dark_menu(
             self.hwnd,
             pt.x,
@@ -2558,6 +2624,7 @@ impl BrowserApp {
             self.font_icon_sm,
             entries,
         );
+        self.active_menu_target = None;
         if cmd_id == 0 {
             self.last_menu_dismiss = Some((HitTarget::SearchEngine, Instant::now()));
         } else if cmd_id >= CMD_SEARCH_ENGINE_BASE {
@@ -2782,6 +2849,7 @@ impl BrowserApp {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
+        self.active_menu_target = Some(HitTarget::Menu);
         let cmd = show_dark_menu(
             self.hwnd,
             pt.x,
@@ -2794,8 +2862,99 @@ impl BrowserApp {
             self.font_icon_sm,
             entries,
         );
+        self.active_menu_target = None;
         if cmd == 0 {
             self.last_menu_dismiss = Some((HitTarget::Menu, Instant::now()));
+        } else {
+            self.run_menu_command(cmd);
+        }
+    }
+
+    fn show_downloads_popup(&mut self, anchor: RECT) {
+        let mut entries = Vec::new();
+        {
+            let cfg = self.config.borrow();
+            if cfg.downloads.is_empty() {
+                entries.push(DarkMenuEntry::item(0, "", "No downloads yet", ""));
+            } else {
+                for (i, dl) in cfg.downloads.iter().take(10).enumerate() {
+                    let status = match dl.state.as_str() {
+                        "downloading" => {
+                            if dl.total_bytes > 0 {
+                                let pct = ((dl.received_bytes as f64 / dl.total_bytes as f64) * 100.0)
+                                    .min(100.0);
+                                format!("{:.0}%", pct)
+                            } else {
+                                "...".to_string()
+                            }
+                        }
+                        "interrupted" => "Failed".to_string(),
+                        _ => "Done".to_string(),
+                    };
+                    let sc: &'static str = match dl.state.as_str() {
+                        "completed" => "Open",
+                        "interrupted" => "Failed",
+                        _ => "Downloading",
+                    };
+                    let label = format!("{} ({})", truncate_str(&dl.filename, 26), status);
+                    let id = if dl.state == "completed" {
+                        CMD_DL_OPEN_BASE + i as u32
+                    } else {
+                        CMD_DOWNLOADS
+                    };
+                    entries.push(DarkMenuEntry::check_item(
+                        id,
+                        RI_ARROW_DOWN,
+                        label,
+                        sc,
+                        dl.state == "completed",
+                    ));
+                }
+            }
+        }
+        entries.push(DarkMenuEntry::Separator);
+        entries.push(DarkMenuEntry::item(
+            CMD_DOWNLOADS,
+            RI_ARROW_DOWN,
+            "All Downloads",
+            "Ctrl+J",
+        ));
+
+        let mut pt = POINT {
+            x: anchor.right,
+            y: anchor.bottom + self.scale(4),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        self.active_menu_target = Some(HitTarget::Downloads);
+        let cmd = show_dark_menu(
+            self.hwnd,
+            pt.x,
+            pt.y,
+            true,
+            300,
+            self.dpi,
+            self.font_ui,
+            self.font_small,
+            self.font_icon_sm,
+            entries,
+        );
+        self.active_menu_target = None;
+        if cmd == 0 {
+            self.last_menu_dismiss = Some((HitTarget::Downloads, Instant::now()));
+        } else if cmd >= CMD_DL_OPEN_BASE {
+            let idx = (cmd - CMD_DL_OPEN_BASE) as usize;
+            let path = self.config.borrow().downloads.get(idx).map(|d| d.path.clone());
+            if let Some(p) = path {
+                if !p.is_empty() && std::path::Path::new(&p).exists() {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &p])
+                        .spawn();
+                } else {
+                    self.open_downloads_tab();
+                }
+            }
         } else {
             self.run_menu_command(cmd);
         }
@@ -2888,9 +3047,12 @@ impl BrowserApp {
     fn on_left_click(&mut self, x: i32, y: i32) {
         self.hide_popups();
         let (target, rect) = self.hit_test(x, y);
-        // Clicking the same toolbar menu button that just dismissed the popup closes it cleanly
+        // Clicking a toolbar menu button while its popup is open (or right as it dismissed) closes it cleanly
+        if self.active_menu_target == Some(target) {
+            return;
+        }
         if let Some((prev_target, ts)) = self.last_menu_dismiss.take() {
-            if prev_target == target && ts.elapsed() < Duration::from_millis(260) {
+            if prev_target == target && ts.elapsed() < Duration::from_millis(280) {
                 return;
             }
         }
@@ -2930,6 +3092,7 @@ impl BrowserApp {
                     }
                 }
             }
+            HitTarget::Downloads => self.show_downloads_popup(rect),
             HitTarget::Menu => self.show_main_menu(rect),
             HitTarget::BookmarkItem(i) => {
                 let url = self
@@ -2963,6 +3126,34 @@ impl BrowserApp {
                 self.show_vertical_tabs_banner = false;
                 self.update_layout();
                 self.repaint();
+            }
+            HitTarget::BannerAllowDownload => {
+                if let Some(pd) = self.pending_download.take() {
+                    attach_download_tracking(
+                        self.hwnd,
+                        pd.tab_id,
+                        &pd.args,
+                        pd.filename,
+                        pd.path,
+                        Rc::clone(&self.events),
+                    );
+                    unsafe {
+                        let _ = pd.args.SetCancel(false);
+                        let _ = pd.deferral.Complete();
+                    }
+                    self.update_layout();
+                    self.repaint();
+                }
+            }
+            HitTarget::BannerCancelDownload => {
+                if let Some(pd) = self.pending_download.take() {
+                    unsafe {
+                        let _ = pd.args.SetCancel(true);
+                        let _ = pd.deferral.Complete();
+                    }
+                    self.update_layout();
+                    self.set_toast("Download blocked");
+                }
             }
             HitTarget::None => {}
         }
@@ -3583,6 +3774,25 @@ impl BrowserApp {
             );
             rx += btn_sq + gap;
 
+            // Downloads button (with active-download highlight)
+            let has_active_dl = self
+                .config
+                .borrow()
+                .downloads
+                .iter()
+                .any(|d| d.state == "downloading");
+            let dl_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
+            self.draw_icon_button(
+                mem_dc,
+                dl_r,
+                RI_ARROW_DOWN,
+                HitTarget::Downloads,
+                true,
+                if has_active_dl { Some(COL_ACCENT_DARK) } else { None },
+                Some(COL_TEXT),
+            );
+            rx += btn_sq + gap;
+
             // Hamburger menu
             let menu_r = RECT { left: rx, top: btn_y, right: rx + btn_sq, bottom: btn_y + btn_h };
             self.draw_icon_button(mem_dc, menu_r, RI_MENU, HitTarget::Menu, true, None, None);
@@ -3645,7 +3855,7 @@ impl BrowserApp {
                 cur_y += bm_h;
             }
 
-            // 3b. Silent Custom UI Suggestion Banner (Vertical Tabs on 16th+ tab)
+            // 3b. Silent Custom UI Banner (Download confirmation takes priority over Vertical Tabs suggestion)
             let ban_h = self.banner_height();
             if ban_h > 0 {
                 let ban_bg = rgb(28, 26, 46);
@@ -3656,10 +3866,83 @@ impl BrowserApp {
                 );
                 let by = cur_y + self.scale(4);
                 let bh = ban_h - self.scale(8);
+                let bgap = self.scale(6);
+
+                if let Some(pd) = &self.pending_download {
+                    let block_w = self.scale(72);
+                    let allow_w = self.scale(84);
+                    let block_r = RECT {
+                        left: w - pad - block_w,
+                        top: by,
+                        right: w - pad,
+                        bottom: by + bh,
+                    };
+                    let allow_r = RECT {
+                        left: block_r.left - bgap - allow_w,
+                        top: by,
+                        right: block_r.left - bgap,
+                        bottom: by + bh,
+                    };
+                    let msg = format!(
+                        "{} is trying to download \"{}\", allow it?",
+                        pd.site, pd.filename
+                    );
+                    let msg_r = RECT {
+                        left: sb_x0 + self.scale(12),
+                        top: cur_y,
+                        right: (allow_r.left - self.scale(10)).max(sb_x0 + self.scale(80)),
+                        bottom: cur_y + ban_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        &msg,
+                        msg_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    let allow_bg = if self.hover_target == HitTarget::BannerAllowDownload {
+                        rgb(38, 166, 112)
+                    } else {
+                        COL_ACCENT_ADBLOCK
+                    };
+                    draw_rounded_pill(mem_dc, allow_r, allow_bg, allow_bg, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Allow",
+                        allow_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerAllowDownload,
+                        rect: allow_r,
+                    });
+
+                    let block_bg = if self.hover_target == HitTarget::BannerCancelDownload {
+                        COL_CLOSE_HOVER
+                    } else {
+                        COL_PILL_BG
+                    };
+                    draw_rounded_pill(mem_dc, block_r, block_bg, COL_BORDER, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Block",
+                        block_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerCancelDownload,
+                        rect: block_r,
+                    });
+                } else {
                 let dont_w = self.scale(158);
                 let later_w = self.scale(72);
                 let yes_w = self.scale(134);
-                let bgap = self.scale(6);
 
                 let dont_r = RECT {
                     left: w - pad - dont_w,
@@ -3758,6 +4041,7 @@ impl BrowserApp {
                     target: HitTarget::BannerDontAskAgain,
                     rect: dont_r,
                 });
+                }
 
                 cur_y += ban_h;
             }
@@ -3833,11 +4117,11 @@ impl BrowserApp {
                 // Helper to register sidebar hit rects translated by sb_top
                 let hit_before = self.hit_rects.len();
 
-                // Row 1: Back, Forward, Reload | [spacer] | Dark, Adblock, Star, Menu
-                let sb_pad = self.scale(8);
-                let c_sz = self.scale(24);
-                let c_y = self.scale(6);
-                let c_gap = self.scale(3);
+                // Row 1: Back, Forward, Reload | [spacer] | Dark, Adblock, Star, Downloads, Menu
+                let sb_pad = self.scale(6);
+                let c_sz = self.scale(22);
+                let c_y = self.scale(7);
+                let c_gap = self.scale(2);
 
                 let back_r = RECT { left: sb_pad, top: c_y, right: sb_pad + c_sz, bottom: c_y + c_sz };
                 self.draw_icon_button(sb_dc, back_r, RI_ARROW_LEFT, HitTarget::Back, can_back, None, None);
@@ -3858,9 +4142,16 @@ impl BrowserApp {
                 let dark_on = self.config.borrow().is_dark_mode_enabled_for_domain(&domain);
                 let ad_on = self.config.borrow().is_adblock_enabled_for_domain(&domain);
                 let bookmarked = self.config.borrow().is_bookmarked(&cur_url);
+                let has_active_dl = self
+                    .config
+                    .borrow()
+                    .downloads
+                    .iter()
+                    .any(|d| d.state == "downloading");
 
                 let menu_r = RECT { left: sb_w - sb_pad - c_sz, top: c_y, right: sb_w - sb_pad, bottom: c_y + c_sz };
-                let star_r = RECT { left: menu_r.left - c_gap - c_sz, top: c_y, right: menu_r.left - c_gap, bottom: c_y + c_sz };
+                let dl_r = RECT { left: menu_r.left - c_gap - c_sz, top: c_y, right: menu_r.left - c_gap, bottom: c_y + c_sz };
+                let star_r = RECT { left: dl_r.left - c_gap - c_sz, top: c_y, right: dl_r.left - c_gap, bottom: c_y + c_sz };
                 let ad_r = RECT { left: star_r.left - c_gap - c_sz, top: c_y, right: star_r.left - c_gap, bottom: c_y + c_sz };
                 let dark_r = RECT { left: ad_r.left - c_gap - c_sz, top: c_y, right: ad_r.left - c_gap, bottom: c_y + c_sz };
 
@@ -3890,6 +4181,15 @@ impl BrowserApp {
                     true,
                     None,
                     Some(if bookmarked { rgb(245, 200, 76) } else { COL_TEXT }),
+                );
+                self.draw_icon_button(
+                    sb_dc,
+                    dl_r,
+                    RI_ARROW_DOWN,
+                    HitTarget::Downloads,
+                    true,
+                    if has_active_dl { Some(COL_ACCENT_DARK) } else { None },
+                    Some(COL_TEXT),
                 );
                 self.draw_icon_button(sb_dc, menu_r, RI_MENU, HitTarget::Menu, true, None, None);
 
