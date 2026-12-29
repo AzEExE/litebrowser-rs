@@ -5,7 +5,7 @@
 <h1 align="center">LiteBrowser RS</h1>
 
 <p align="center">
-  A low-RAM native Windows 11 browser written in <strong>Rust</strong>, wrapping Windows 11's built-in <strong>WebView2</strong> runtime with <strong><code>adblock-rust</code></strong> compiled directly into a single ~4.8 MB executable.
+  A low-RAM native Windows 11 browser written in <strong>Rust</strong>, wrapping Windows 11's built-in <strong>WebView2</strong> runtime with <strong><code>adblock-rust</code></strong> compiled directly into a single ~5.0 MB executable.
 </p>
 
 > [!IMPORTANT]
@@ -33,7 +33,7 @@
 |---|---|
 | `Ctrl+T` / `Ctrl+Shift+N` | New Tab / New Private Tab |
 | `Ctrl+W` / `Ctrl+Shift+T` | Close Tab / Reopen Closed Tab |
-| `Ctrl+L` | Focus Address Bar |
+| `Ctrl+L` / `Ctrl+E` | Focus Address Bar |
 | `Ctrl+K` / `Ctrl+Shift+P` | Command Palette |
 | `Ctrl+Alt+R` | Toggle Reader Mode |
 | `Ctrl+H` | Open History (`lite://history`) |
