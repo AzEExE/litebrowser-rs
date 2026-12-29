@@ -322,6 +322,9 @@ impl AppConfig {
                 if cfg.home_url == "https://duckduckgo.com" || cfg.home_url.is_empty() {
                     cfg.home_url = default_home_url();
                 }
+                // Deduplicate any stacked history entries from earlier builds
+                let mut seen = HashSet::new();
+                cfg.history.retain(|h| seen.insert(normalize_url_key(&h.url)));
                 return cfg;
             }
         }
@@ -461,24 +464,25 @@ impl AppConfig {
             }
         }
 
-        if let Some(last) = self.history.first_mut() {
-            if last.url == url {
-                if !title.is_empty() {
-                    last.title = title.to_string();
-                }
-                last.timestamp = now;
-                self.save();
-                return;
-            }
-        }
+        // Deduplicate against the entire history list (ignoring trailing slash)
+        // so pasting/visiting the same URL repeatedly moves it to the top instead of stacking.
+        let key = normalize_url_key(url);
+        let prev_title = self
+            .history
+            .iter()
+            .find(|h| normalize_url_key(&h.url) == key)
+            .map(|h| h.title.clone());
+        self.history.retain(|h| normalize_url_key(&h.url) != key);
+
+        let final_title = if !title.is_empty() {
+            title.to_string()
+        } else {
+            prev_title.unwrap_or_else(|| url.to_string())
+        };
         self.history.insert(
             0,
             HistoryEntry {
-                title: if title.is_empty() {
-                    url.to_string()
-                } else {
-                    title.to_string()
-                },
+                title: final_title,
                 url: url.to_string(),
                 timestamp: now,
             },
@@ -630,6 +634,10 @@ impl AppConfig {
             .url_template
             .replace("{query}", &encoded)
     }
+}
+
+pub fn normalize_url_key(raw_url: &str) -> String {
+    raw_url.trim().trim_end_matches('/').to_lowercase()
 }
 
 pub fn extract_domain(raw_url: &str) -> String {
