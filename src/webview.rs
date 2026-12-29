@@ -1069,10 +1069,18 @@ pub fn toggle_reader_mode(webview: &ICoreWebView2) {
 }
 
 /// Zero-RAM Auto Picture-in-Picture on tab switch:
-/// Uses Chromium's native GPU PiP surface via CDP `Runtime.evaluate` with `userGesture: true`
-/// so no extra WebView, no canvas copy, and no fake mouse clicks are needed.
-pub fn try_enter_pip_on_leave(webview: &ICoreWebView2) {
-    const ENTER_PIP_EXPR: &str = r#"(function(){
+/// Runs `await best.requestPictureInPicture()` via CDP `Runtime.evaluate` with
+/// `userGesture: true` + `awaitPromise: true` BEFORE hiding `prev_controller`,
+/// so Chromium's PiP window attaches while the document is still visible.
+/// Only hides `prev_controller` once the promise settles (and only if `prev_tab_id`
+/// is still not the active tab).
+pub fn try_enter_pip_then_hide(
+    webview: &ICoreWebView2,
+    prev_controller: ICoreWebView2Controller,
+    prev_tab_id: u64,
+    active_tab_id: Rc<std::cell::Cell<u64>>,
+) {
+    const ENTER_PIP_EXPR: &str = r#"(async function(){
         if (!document.pictureInPictureEnabled || document.pictureInPictureElement) return;
         function collectVideos(doc, out) {
             try {
@@ -1094,21 +1102,36 @@ pub fn try_enter_pip_on_leave(webview: &ICoreWebView2) {
         }
         if (best) {
             try { best.disablePictureInPicture = false; } catch(_) {}
-            try { best.requestPictureInPicture().catch(()=>{}); } catch(_) {}
+            try { await best.requestPictureInPicture(); } catch(_) {}
         }
     })()"#;
 
     let params = serde_json::json!({
         "expression": ENTER_PIP_EXPR,
         "userGesture": true,
-        "awaitPromise": false
+        "awaitPromise": true
     })
     .to_string();
     let method = HSTRING::from("Runtime.evaluate");
     let params_h = HSTRING::from(params);
-    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let active_cb = Rc::clone(&active_tab_id);
+    let ctrl_cb = prev_controller.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
+        if active_cb.get() != prev_tab_id {
+            unsafe {
+                let _ = ctrl_cb.SetIsVisible(false);
+            }
+        }
+        Ok(())
+    }));
     unsafe {
-        let _ = webview.CallDevToolsProtocolMethod(&method, &params_h, &handler);
+        if webview
+            .CallDevToolsProtocolMethod(&method, &params_h, &handler)
+            .is_err()
+            && active_tab_id.get() != prev_tab_id
+        {
+            let _ = prev_controller.SetIsVisible(false);
+        }
     }
 }
 
