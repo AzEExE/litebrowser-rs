@@ -13,7 +13,7 @@ mod vault;
 mod webview;
 
 use crate::adblock_engine::AdblockService;
-use crate::config::{extract_domain, AppConfig, DownloadRecord, SessionTab};
+use crate::config::{extract_domain, normalize_url_key, AppConfig, DownloadRecord, SessionTab};
 use crate::dark_menu::{show_dark_menu, DarkMenuEntry};
 use crate::favicon::draw_favicon;
 use crate::importer::{
@@ -886,31 +886,36 @@ impl BrowserApp {
         }
 
         let mut items = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
         for (i, t) in self.tabs.iter().enumerate() {
             // Never suggest switching to the tab the user is already on
             if i == self.active_tab {
                 continue;
             }
             if t.title.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q) {
-                items.push(SuggestionItem {
-                    label: format!("[Switch Tab] {} — {}", t.title, truncate_str(&t.url, 52)),
-                    action: SuggestionAction::SwitchTab(i),
-                });
+                if seen_urls.insert(normalize_url_key(&t.url)) {
+                    items.push(SuggestionItem {
+                        label: format!("[Switch Tab] {} — {}", t.title, truncate_str(&t.url, 52)),
+                        action: SuggestionAction::SwitchTab(i),
+                    });
+                }
             }
         }
         {
             let cfg = self.config.borrow();
             for b in &cfg.bookmarks {
                 if b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) {
-                    items.push(SuggestionItem {
-                        label: format!("★ {} — {}", b.title, truncate_str(&b.url, 52)),
-                        action: SuggestionAction::Navigate(b.url.clone()),
-                    });
+                    if seen_urls.insert(normalize_url_key(&b.url)) {
+                        items.push(SuggestionItem {
+                            label: format!("★ {} — {}", b.title, truncate_str(&b.url, 52)),
+                            action: SuggestionAction::Navigate(b.url.clone()),
+                        });
+                    }
                 }
             }
-            for h in cfg.history.iter().take(60) {
+            for h in cfg.history.iter().take(80) {
                 if h.title.to_lowercase().contains(&q) || h.url.to_lowercase().contains(&q) {
-                    if !items.iter().any(|x| x.label.contains(&h.url)) {
+                    if seen_urls.insert(normalize_url_key(&h.url)) {
                         items.push(SuggestionItem {
                             label: format!("{} — {}", h.title, truncate_str(&h.url, 52)),
                             action: SuggestionAction::Navigate(h.url.clone()),
