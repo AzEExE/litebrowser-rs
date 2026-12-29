@@ -1,10 +1,11 @@
-## What's New in v0.1.2
+## What's New in v0.1.3
 
-### Downloads & Security UX
-- **Toolbar Downloads Icon & Popup:** Added a dedicated Downloads button (`↓`) next to the Hamburger menu (in both Horizontal and Vertical tab modes) that highlights while downloading and opens a sleek dark popup of recent downloads (click any completed file to open it directly, or open the full `lite://downloads` page with `Ctrl+J`).
-- **Silent In-Browser Download Confirmation:** Replaced the Windows warning popup dialog with a non-blocking, silent dark banner right inside the browser chrome (`"<website> is trying to download <file.ext>, allow it?"`) with **Allow** and **Block** buttons.
-- **Fixed 100% Download Status:** Downloads reaching 100% now reliably mark as **Downloaded** (never getting stuck on "Downloading" or downgrading back).
+### Address Bar & Real-Time Search Suggestions
+- **Live Search Engine Autocomplete:** Typing in the address bar now fetches real-time suggestions from your currently selected search engine (**Google**, **YouTube**, **Brave Search**, **Wikipedia**, and **DuckDuckGo** for DuckDuckGo/Startpage/custom engines) in a debounced background thread with zero extra dependencies and ~0 MB extra RAM. Automatically skipped in Private Tabs and when typing direct URLs.
+- **Custom Dark Suggestion Dropdown:** Replaced the classic Win32 listbox with a custom-painted, flicker-free dark Win32/GDI popup matching the rest of the browser UI (Windows 11 DWM rounded corners, dark border, Remix Icons per result type, hover/selection pill, and right-aligned hints). Stays cleanly scoped to the browser window and never overlaps other apps.
+- **`Tab` Key Autocomplete & `Ctrl+E` Shortcut:** Press `Tab` while navigating suggestions with the arrow keys to complete the highlighted search phrase or URL directly into the address bar; press `Ctrl+E` (alongside `Ctrl+L`) from anywhere to focus and select the address bar.
+- **URL Deduplication:** Pasting or navigating to the same URL multiple times no longer creates stacked duplicate entries in history or address bar suggestions.
 
-### UI & Navigation Fixes
-- **Clickable Address Bar Suggestions:** Fixed `EN_KILLFOCUS` hiding the autocomplete dropdown before a mouse click registered — single-clicking any suggestion now navigates or switches tabs immediately.
-- **Hamburger Menu Click-Again-to-Close:** Fixed clicking the Hamburger (or Downloads / Search Engine) button while its popup is open so it cleanly closes on the first click instead of re-opening.
+### Auto Picture-in-Picture
+- **Fixed Auto-PiP on Tab Switch & New Tab:** Awaits `requestPictureInPicture()` before hiding the previous tab so Auto-PiP triggers reliably when switching tabs or opening a new tab (`Ctrl+T` / `+`).
+- **Auto-Dock Back on Return:** Returning to the tab that spawned Picture-in-Picture automatically exits PiP and docks the video back into its original player on the page (including same-origin iframes).

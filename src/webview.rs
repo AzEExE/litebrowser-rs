@@ -894,7 +894,9 @@ pub fn create_tab_webview(
                             (true, false, false, 0x54) => Some(SHORTCUT_NEW_TAB),
                             (true, true, false, 0x4E) => Some(SHORTCUT_NEW_PRIVATE_TAB), // Ctrl+Shift+N
                             (true, false, false, 0x57) => Some(SHORTCUT_CLOSE_TAB),
-                            (true, false, false, 0x4C) => Some(SHORTCUT_FOCUS_OMNIBOX),
+                            (true, false, false, 0x4C) | (true, false, false, 0x45) => {
+                                Some(SHORTCUT_FOCUS_OMNIBOX)
+                            }
                             (true, true, false, 0x54) => Some(SHORTCUT_REOPEN_TAB),
                             (true, false, false, k) if k == VK_TAB.0 as u32 => {
                                 Some(SHORTCUT_NEXT_TAB)

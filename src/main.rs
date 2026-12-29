@@ -8,6 +8,7 @@ mod favicon;
 mod importer;
 mod memory;
 mod pages;
+mod suggest;
 mod tabs;
 mod vault;
 mod webview;
@@ -21,6 +22,7 @@ use crate::importer::{
     import_html_bookmarks, import_passwords_csv, parse_netscape_cookies, pick_open_file,
 };
 use crate::memory::{disable_eco_qos, sample_memory_stats, MemoryStats};
+use crate::suggest::{spawn_search_suggest, RemoteSuggestResult};
 use crate::tabs::{ClosedTab, Tab, TabState};
 use crate::vault::PasswordVault;
 use crate::webview::{
@@ -38,7 +40,7 @@ use crate::webview::{
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -57,9 +59,10 @@ use windows::Win32::Graphics::Gdi::{
     DrawTextW, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, LineTo, MonitorFromPoint,
     MoveToEx, RemoveFontMemResourceEx, RoundRect, ScreenToClient, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -81,16 +84,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
     EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG,
-    NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IDYES, IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT,
+    LBS_NOTIFY, LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_YESNO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // Embedded Remix Icon 4.6.0 TrueType font
@@ -111,6 +114,7 @@ const RI_RESTORE: &str = "\u{ECD5}";
 const RI_MENU: &str = "\u{EF3E}";
 const RI_MOON: &str = "\u{EF72}";
 const RI_REFRESH: &str = "\u{F064}";
+const RI_SEARCH: &str = "\u{F0D1}";
 const RI_SHIELD_CHECK: &str = "\u{F0FF}";
 const RI_SHIELD_OFF: &str = "\u{F108}";
 const RI_PRIVATE: &str = "\u{F17F}";
@@ -132,10 +136,11 @@ const WM_APP_PALETTE_ENTER: u32 = WM_APP + 25;
 const WM_APP_PALETTE_ESC: u32 = WM_APP + 26;
 const WM_APP_PALETTE_NAV_LIST: u32 = WM_APP + 27;
 const WM_APP_RAM_UPDATED: u32 = WM_APP + 28;
+const WM_APP_SUGGESTIONS_READY: u32 = WM_APP + 29;
+const WM_APP_OMNIBOX_TAB: u32 = WM_APP + 30;
 
 const ID_OMNIBOX: u16 = 101;
 const ID_FIND_EDIT: u16 = 102;
-const ID_SUGGEST_LIST: u16 = 103;
 const ID_PALETTE_EDIT: u16 = 104;
 const ID_PALETTE_LIST: u16 = 105;
 
@@ -256,8 +261,18 @@ enum SuggestionAction {
     Command(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuggestKind {
+    Tab,
+    Bookmark,
+    History,
+    Search,
+}
+
 struct SuggestionItem {
     label: String,
+    sublabel: String,
+    kind: SuggestKind,
     action: SuggestionAction,
 }
 
@@ -266,7 +281,6 @@ struct BrowserApp {
     omnibox: HWND,
     find_edit: HWND,
     suggest_popup: HWND,
-    suggest_list: HWND,
     palette_popup: HWND,
     palette_edit: HWND,
     palette_list: HWND,
@@ -296,6 +310,9 @@ struct BrowserApp {
 
     suppress_omnibox_change: bool,
     suggest_items: Vec<SuggestionItem>,
+    suggest_selected: Option<usize>,
+    suggest_seq: Arc<AtomicU64>,
+    suggest_remote: Arc<Mutex<RemoteSuggestResult>>,
     palette_items: Vec<SuggestionItem>,
 
     find_visible: bool,
@@ -401,45 +418,39 @@ impl BrowserApp {
             h
         };
 
-        // Zero-RAM native floating autocomplete popup (floats cleanly above WebView2!)
+        // Zero-RAM custom-painted dark floating autocomplete popup (owned by main window:
+        // floats above WebView2 without ever overlapping other applications!)
         let suggest_popup = unsafe {
-            CreateWindowExW(
-                Default::default(),
+            let pop = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("LiteBrowserPopupClass"),
                 w!(""),
-                WS_POPUP | WS_BORDER,
+                WS_POPUP,
                 0,
                 0,
-                300,
-                160,
+                340,
+                180,
                 hwnd,
                 None,
                 hinst,
                 None,
             )
-            .unwrap_or_default()
-        };
-        let suggest_list = unsafe {
-            let lb = CreateWindowExW(
-                Default::default(),
-                w!("LISTBOX"),
-                w!(""),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_VSCROLL
-                    | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
-                0,
-                0,
-                300,
-                160,
-                suggest_popup,
-                HMENU(ID_SUGGEST_LIST as _),
-                hinst,
-                None,
-            )
             .unwrap_or_default();
-            SendMessageW(lb, WM_SETFONT, WPARAM(font_ui.0 as usize), LPARAM(1));
-            lb
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                pop,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                &corner_pref as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_col: u32 = COL_BORDER.0;
+            let _ = DwmSetWindowAttribute(
+                pop,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34),
+                &border_col as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            pop
         };
 
         // Zero-RAM native floating Command Palette (Ctrl+K / Ctrl+Shift+P)
@@ -554,7 +565,6 @@ impl BrowserApp {
             omnibox,
             find_edit,
             suggest_popup,
-            suggest_list,
             palette_popup,
             palette_edit,
             palette_list,
@@ -580,6 +590,9 @@ impl BrowserApp {
             closed_tabs: Vec::new(),
             suppress_omnibox_change: false,
             suggest_items: Vec::new(),
+            suggest_selected: None,
+            suggest_seq: Arc::new(AtomicU64::new(0)),
+            suggest_remote: Arc::new(Mutex::new(RemoteSuggestResult::default())),
             palette_items: Vec::new(),
             find_visible: false,
             ram_stats,
@@ -781,6 +794,8 @@ impl BrowserApp {
             if q.is_empty() || hay.contains(&q) {
                 items.push(SuggestionItem {
                     label: format!("[Tab] {} — {}", t.display_title(), truncate_str(&t.url, 48)),
+                    sublabel: String::new(),
+                    kind: SuggestKind::Tab,
                     action: SuggestionAction::SwitchTab(i),
                 });
             }
@@ -803,6 +818,8 @@ impl BrowserApp {
             if q.is_empty() || lbl.to_lowercase().contains(&q) {
                 items.push(SuggestionItem {
                     label: lbl.to_string(),
+                    sublabel: String::new(),
+                    kind: SuggestKind::Search,
                     action: SuggestionAction::Command(cmd),
                 });
             }
@@ -817,6 +834,8 @@ impl BrowserApp {
                 {
                     items.push(SuggestionItem {
                         label: format!("[Bookmark] {} — {}", b.title, truncate_str(&b.url, 44)),
+                        sublabel: String::new(),
+                        kind: SuggestKind::Bookmark,
                         action: SuggestionAction::Navigate(b.url.clone()),
                     });
                 }
@@ -827,6 +846,8 @@ impl BrowserApp {
                 {
                     items.push(SuggestionItem {
                         label: format!("[History] {} — {}", h.title, truncate_str(&h.url, 44)),
+                        sublabel: String::new(),
+                        kind: SuggestKind::History,
                         action: SuggestionAction::Navigate(h.url.clone()),
                     });
                 }
@@ -869,16 +890,23 @@ impl BrowserApp {
         if self.suppress_omnibox_change {
             return;
         }
+        let seq = self.suggest_seq.fetch_add(1, Ordering::Relaxed) + 1;
+
         // Only show autocomplete while the user is actively typing in the omnibox
         if unsafe { GetFocus() } != self.omnibox {
+            self.suggest_items.clear();
+            self.suggest_selected = None;
             unsafe {
                 let _ = ShowWindow(self.suggest_popup, SW_HIDE);
             }
             return;
         }
         let raw = get_window_text(self.omnibox);
-        let q = raw.trim().to_lowercase();
-        if q.len() < 1 {
+        let trimmed = raw.trim();
+        let q = trimmed.to_lowercase();
+        if q.is_empty() {
+            self.suggest_items.clear();
+            self.suggest_selected = None;
             unsafe {
                 let _ = ShowWindow(self.suggest_popup, SW_HIDE);
             }
@@ -895,39 +923,168 @@ impl BrowserApp {
             if t.title.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q) {
                 if seen_urls.insert(normalize_url_key(&t.url)) {
                     items.push(SuggestionItem {
-                        label: format!("[Switch Tab] {} — {}", t.title, truncate_str(&t.url, 52)),
+                        label: t.display_title(),
+                        sublabel: "Switch to tab".to_string(),
+                        kind: SuggestKind::Tab,
                         action: SuggestionAction::SwitchTab(i),
                     });
+                    if items.len() >= 2 {
+                        break;
+                    }
                 }
             }
         }
-        {
+        let engine_name = {
             let cfg = self.config.borrow();
+            let mut bm_added = 0usize;
             for b in &cfg.bookmarks {
                 if b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) {
                     if seen_urls.insert(normalize_url_key(&b.url)) {
+                        let d = extract_domain(&b.url);
+                        let host = if d.is_empty() {
+                            truncate_str(&b.url, 32)
+                        } else {
+                            d
+                        };
                         items.push(SuggestionItem {
-                            label: format!("★ {} — {}", b.title, truncate_str(&b.url, 52)),
+                            label: if b.title.is_empty() {
+                                host.clone()
+                            } else {
+                                b.title.clone()
+                            },
+                            sublabel: host,
+                            kind: SuggestKind::Bookmark,
                             action: SuggestionAction::Navigate(b.url.clone()),
                         });
+                        bm_added += 1;
+                        if bm_added >= 2 {
+                            break;
+                        }
                     }
                 }
             }
+            let mut hist_added = 0usize;
             for h in cfg.history.iter().take(80) {
                 if h.title.to_lowercase().contains(&q) || h.url.to_lowercase().contains(&q) {
                     if seen_urls.insert(normalize_url_key(&h.url)) {
+                        let d = extract_domain(&h.url);
+                        let host = if d.is_empty() {
+                            truncate_str(&h.url, 32)
+                        } else {
+                            d
+                        };
                         items.push(SuggestionItem {
-                            label: format!("{} — {}", h.title, truncate_str(&h.url, 52)),
+                            label: if h.title.is_empty() {
+                                host.clone()
+                            } else {
+                                h.title.clone()
+                            },
+                            sublabel: host,
+                            kind: SuggestKind::History,
                             action: SuggestionAction::Navigate(h.url.clone()),
                         });
+                        hist_added += 1;
+                        if hist_added >= 3 {
+                            break;
+                        }
                     }
                 }
             }
+            cfg.current_search_engine().name.clone()
+        };
+
+        items.truncate(5);
+        self.suggest_items = items;
+        self.suggest_selected = None;
+
+        // Kick off real-time search engine autocomplete in a debounced background thread
+        // (skipped in Private tabs and when typing an explicit URL/protocol)
+        let is_private = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.is_private)
+            .unwrap_or(false);
+        let looks_like_url = q.contains("://")
+            || q.starts_with("lite:")
+            || q.starts_with("about:")
+            || q.starts_with("edge:")
+            || (q.contains('.') && !q.contains(' '));
+        if !is_private && !looks_like_url && trimmed.chars().count() >= 2 {
+            spawn_search_suggest(
+                self.hwnd.0 as isize,
+                WM_APP_SUGGESTIONS_READY,
+                seq,
+                Arc::clone(&self.suggest_seq),
+                Arc::clone(&self.suggest_remote),
+                trimmed.to_string(),
+                engine_name,
+            );
         }
 
-        items.truncate(7);
-        self.suggest_items = items;
+        self.layout_and_paint_suggest_popup();
+    }
 
+    fn merge_remote_suggestions(&mut self, seq: u64) {
+        if self.suggest_seq.load(Ordering::Relaxed) != seq {
+            return;
+        }
+        if unsafe { GetFocus() } != self.omnibox {
+            return;
+        }
+        let res = match self.suggest_remote.lock() {
+            Ok(g) if g.seq == seq => g.clone(),
+            _ => return,
+        };
+        if res.suggestions.is_empty() {
+            return;
+        }
+
+        // Remove any previous remote search items and keep local items (max 4 so live suggestions fit)
+        self.suggest_items.retain(|i| i.kind != SuggestKind::Search);
+        self.suggest_items.truncate(4);
+
+        let template = self
+            .config
+            .borrow()
+            .current_search_engine()
+            .url_template
+            .clone();
+        let mut seen_labels: std::collections::HashSet<String> = self
+            .suggest_items
+            .iter()
+            .map(|i| i.label.to_lowercase())
+            .collect();
+
+        for s in res.suggestions {
+            if self.suggest_items.len() >= 8 {
+                break;
+            }
+            let key = s.to_lowercase();
+            if seen_labels.insert(key) {
+                let encoded = s
+                    .bytes()
+                    .map(|b| match b {
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                            (b as char).to_string()
+                        }
+                        b' ' => "+".to_string(),
+                        _ => format!("%{:02X}", b),
+                    })
+                    .collect::<String>();
+                let search_url = template.replace("{query}", &encoded);
+                self.suggest_items.push(SuggestionItem {
+                    label: s,
+                    sublabel: res.engine_name.clone(),
+                    kind: SuggestKind::Search,
+                    action: SuggestionAction::Navigate(search_url),
+                });
+            }
+        }
+
+        self.layout_and_paint_suggest_popup();
+    }
+
+    fn layout_and_paint_suggest_popup(&mut self) {
         if self.suggest_items.is_empty() {
             unsafe {
                 let _ = ShowWindow(self.suggest_popup, SW_HIDE);
@@ -939,45 +1096,238 @@ impl BrowserApp {
         unsafe {
             let _ = GetWindowRect(self.omnibox, &mut or);
         }
-        let row_h = self.scale(24);
-        let ph = (self.suggest_items.len() as i32 * row_h + self.scale(6)).min(self.scale(190));
-        let pw = (or.right - or.left) + self.scale(36);
+        let pad_v = self.scale(6);
+        let row_h = self.scale(34);
+        let ph = (self.suggest_items.len() as i32 * row_h + pad_v * 2).min(self.scale(292));
+        let pw = ((or.right - or.left) + self.scale(36)).max(self.scale(340));
+        let mut px = or.left - self.scale(28);
+        let mut py = or.bottom + self.scale(8);
+
+        // Clamp cleanly inside the current monitor work area
         unsafe {
-            SendMessageW(self.suggest_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            for item in &self.suggest_items {
-                let h = HSTRING::from(item.label.as_str());
-                SendMessageW(
-                    self.suggest_list,
-                    LB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(h.as_ptr() as isize),
-                );
+            let mon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let wa = mi.rcWork;
+                if px + pw > wa.right - 8 {
+                    px = (wa.right - pw - 8).max(wa.left + 8);
+                }
+                if px < wa.left + 8 {
+                    px = wa.left + 8;
+                }
+                if py + ph > wa.bottom - 8 {
+                    py = (or.top - ph - self.scale(8)).max(wa.top + 8);
+                }
             }
-            let _ = MoveWindow(
-                self.suggest_popup,
-                or.left - self.scale(28),
-                or.bottom + self.scale(6),
-                pw,
-                ph,
-                true,
-            );
-            let _ = MoveWindow(self.suggest_list, 0, 0, pw, ph, true);
+            let _ = MoveWindow(self.suggest_popup, px, py, pw, ph, true);
             let _ = ShowWindow(self.suggest_popup, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(self.suggest_popup, None, false);
+        }
+    }
+
+    fn step_suggest_selection(&mut self, dir: isize) {
+        if self.suggest_items.is_empty() {
+            return;
+        }
+        let len = self.suggest_items.len() as isize;
+        let next = match self.suggest_selected {
+            None => {
+                if dir > 0 {
+                    0
+                } else {
+                    (len - 1) as usize
+                }
+            }
+            Some(cur) => (cur as isize + dir).rem_euclid(len) as usize,
+        };
+        self.suggest_selected = Some(next);
+        unsafe {
+            let _ = InvalidateRect(self.suggest_popup, None, false);
+        }
+    }
+
+    fn paint_suggest_popup(&self) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.suggest_popup, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(self.suggest_popup, &mut rc);
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            SetBkMode(mem_dc, TRANSPARENT);
+
+            let bg = rgb(24, 25, 34);
+            let hover_bg = rgb(44, 46, 62);
+            fill_solid(mem_dc, rc, bg);
+
+            // Subtle outer 1px border
+            let border_pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+            let old_p = SelectObject(mem_dc, border_pen);
+            let _ = MoveToEx(mem_dc, 0, 0, None);
+            let _ = LineTo(mem_dc, w - 1, 0);
+            let _ = LineTo(mem_dc, w - 1, h - 1);
+            let _ = LineTo(mem_dc, 0, h - 1);
+            let _ = LineTo(mem_dc, 0, 0);
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(border_pen);
+
+            let pad_v = self.scale(6);
+            let pad_h = self.scale(6);
+            let row_h = self.scale(34);
+            let icon_w = self.scale(28);
+            let sub_w = (w / 3).clamp(self.scale(72), self.scale(150));
+
+            for (idx, item) in self.suggest_items.iter().enumerate() {
+                let y = pad_v + idx as i32 * row_h;
+                if y >= h {
+                    break;
+                }
+                let row_rc = RECT {
+                    left: pad_h,
+                    top: y + self.scale(1),
+                    right: w - pad_h,
+                    bottom: y + row_h - self.scale(1),
+                };
+                let selected = self.suggest_selected == Some(idx);
+                if selected {
+                    draw_rounded_pill(mem_dc, row_rc, hover_bg, rgb(66, 70, 94), self.scale(8));
+                    let accent_rc = RECT {
+                        left: row_rc.left + self.scale(3),
+                        top: row_rc.top + self.scale(7),
+                        right: row_rc.left + self.scale(6),
+                        bottom: row_rc.bottom - self.scale(7),
+                    };
+                    draw_rounded_pill(
+                        mem_dc,
+                        accent_rc,
+                        COL_ACCENT_DARK,
+                        COL_ACCENT_DARK,
+                        self.scale(2),
+                    );
+                }
+
+                let (icon, icon_col) = match item.kind {
+                    SuggestKind::Tab => (RI_ARROW_RIGHT, rgb(146, 128, 255)),
+                    SuggestKind::Bookmark => (RI_STAR_FILL, rgb(245, 194, 66)),
+                    SuggestKind::History => (RI_REFRESH, COL_TEXT_MUTED),
+                    SuggestKind::Search => (RI_SEARCH, rgb(110, 178, 255)),
+                };
+
+                let icon_rc = RECT {
+                    left: row_rc.left + self.scale(8),
+                    top: row_rc.top,
+                    right: row_rc.left + self.scale(8) + icon_w,
+                    bottom: row_rc.bottom,
+                };
+                draw_text(
+                    mem_dc,
+                    icon,
+                    icon_rc,
+                    self.font_icon_sm,
+                    icon_col,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let has_sub = !item.sublabel.is_empty();
+                let label_right = if has_sub {
+                    row_rc.right - sub_w - self.scale(12)
+                } else {
+                    row_rc.right - self.scale(12)
+                };
+                let label_rc = RECT {
+                    left: icon_rc.right + self.scale(4),
+                    top: row_rc.top,
+                    right: label_right.max(icon_rc.right + self.scale(40)),
+                    bottom: row_rc.bottom,
+                };
+                draw_text(
+                    mem_dc,
+                    &item.label,
+                    label_rc,
+                    self.font_ui,
+                    COL_TEXT,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+
+                if has_sub {
+                    let sub_rc = RECT {
+                        left: label_rc.right + self.scale(8),
+                        top: row_rc.top,
+                        right: row_rc.right - self.scale(12),
+                        bottom: row_rc.bottom,
+                    };
+                    draw_text(
+                        mem_dc,
+                        &item.sublabel,
+                        sub_rc,
+                        self.font_small,
+                        if selected { rgb(184, 186, 206) } else { COL_TEXT_MUTED },
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+            }
+
+            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(mem_bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = EndPaint(self.suggest_popup, &ps);
         }
     }
 
     fn execute_suggest_selection(&mut self) -> bool {
-        let sel = unsafe { SendMessageW(self.suggest_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-        if sel < 0 {
+        let Some(sel) = self.suggest_selected else {
             return false;
-        }
-        let action = self.suggest_items.get(sel as usize).map(|s| s.action.clone());
+        };
+        let action = self.suggest_items.get(sel).map(|s| s.action.clone());
+        self.suggest_selected = None;
         self.hide_popups();
         if let Some(act) = action {
             self.run_suggestion_action(act);
             return true;
         }
         false
+    }
+
+    fn complete_suggest_into_omnibox(&mut self) {
+        if self.suggest_items.is_empty() {
+            return;
+        }
+        let idx = self.suggest_selected.unwrap_or(0);
+        let Some(item) = self.suggest_items.get(idx) else {
+            return;
+        };
+        let completion = match item.kind {
+            SuggestKind::Search => item.label.clone(),
+            SuggestKind::Bookmark | SuggestKind::History => match &item.action {
+                SuggestionAction::Navigate(u) => u.clone(),
+                _ => item.label.clone(),
+            },
+            SuggestKind::Tab => match &item.action {
+                SuggestionAction::SwitchTab(ti) => self
+                    .tabs
+                    .get(*ti)
+                    .map(|t| t.url.clone())
+                    .unwrap_or_else(|| item.label.clone()),
+                _ => item.label.clone(),
+            },
+        };
+        let utf16_len = completion.encode_utf16().count();
+        let h = HSTRING::from(completion);
+        self.suppress_omnibox_change = true;
+        unsafe {
+            let _ = SetWindowTextW(self.omnibox, &h);
+            SendMessageW(self.omnibox, EM_SETSEL, WPARAM(utf16_len), LPARAM(utf16_len as isize));
+        }
+        self.suppress_omnibox_change = false;
+        self.update_omnibox_suggestions();
     }
 
     fn run_suggestion_action(&mut self, action: SuggestionAction) {
@@ -4774,11 +5124,51 @@ unsafe extern "system" fn popup_wnd_proc(
     let app = &mut *ptr;
     match msg {
         WM_ERASEBKGND => {
+            if hwnd == app.suggest_popup {
+                return LRESULT(1);
+            }
             let hdc = HDC(wparam.0 as _);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             fill_solid(hdc, rc, COL_TAB_ACTIVE);
             LRESULT(1)
+        }
+        WM_PAINT if hwnd == app.suggest_popup => {
+            app.paint_suggest_popup();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if hwnd == app.suggest_popup => {
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let pad_v = app.scale(6);
+            let row_h = app.scale(34);
+            let hit = if y >= pad_v {
+                let idx = ((y - pad_v) / row_h) as usize;
+                if idx < app.suggest_items.len() {
+                    Some(idx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if hit != app.suggest_selected {
+                app.suggest_selected = hit;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN if hwnd == app.suggest_popup => {
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let pad_v = app.scale(6);
+            let row_h = app.scale(34);
+            if y >= pad_v {
+                let idx = ((y - pad_v) / row_h) as usize;
+                if idx < app.suggest_items.len() {
+                    app.suggest_selected = Some(idx);
+                    app.execute_suggest_selection();
+                }
+            }
+            LRESULT(0)
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as _);
@@ -4795,9 +5185,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if id == ID_SUGGEST_LIST && (code == LBN_SELCHANGE || code == LBN_DBLCLK) {
-                app.execute_suggest_selection();
-            } else if id == ID_PALETTE_EDIT && code == EN_CHANGE {
+            if id == ID_PALETTE_EDIT && code == EN_CHANGE {
                 let q = get_window_text(app.palette_edit);
                 app.refresh_palette_results(&q);
             } else if id == ID_PALETTE_LIST && code == LBN_DBLCLK {
@@ -5024,7 +5412,15 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_OMNIBOX_NAV_LIST => {
-            step_listbox(app.suggest_list, wparam.0 as isize);
+            app.step_suggest_selection(wparam.0 as isize);
+            LRESULT(0)
+        }
+        WM_APP_OMNIBOX_TAB => {
+            app.complete_suggest_into_omnibox();
+            LRESULT(0)
+        }
+        WM_APP_SUGGESTIONS_READY => {
+            app.merge_remote_suggestions(wparam.0 as u64);
             LRESULT(0)
         }
         WM_APP_OMNIBOX_ESC => {
@@ -5074,7 +5470,12 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             let state = (wparam.0 & 0xFFFF) as u32;
             let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
-            if state != WA_INACTIVE && !minimized {
+            if state == WA_INACTIVE {
+                let other = HWND(lparam.0 as _);
+                if other != app.suggest_popup && other != app.palette_popup {
+                    app.hide_popups();
+                }
+            } else if !minimized {
                 let focused = GetFocus();
                 if focused != app.omnibox
                     && focused != app.find_edit
@@ -5097,7 +5498,9 @@ unsafe extern "system" fn wnd_proc(
                 (true, false, false, 0x54) => app.handle_shortcut(SHORTCUT_NEW_TAB),
                 (true, true, false, 0x4E) => app.handle_shortcut(SHORTCUT_NEW_PRIVATE_TAB),
                 (true, false, false, 0x57) => app.handle_shortcut(SHORTCUT_CLOSE_TAB),
-                (true, false, false, 0x4C) => app.handle_shortcut(SHORTCUT_FOCUS_OMNIBOX),
+                (true, false, false, 0x4C) | (true, false, false, 0x45) => {
+                    app.handle_shortcut(SHORTCUT_FOCUS_OMNIBOX)
+                }
                 (true, true, false, 0x54) => app.handle_shortcut(SHORTCUT_REOPEN_TAB),
                 (true, false, false, 0x4B) | (true, true, false, 0x50) => {
                     app.handle_shortcut(SHORTCUT_COMMAND_PALETTE)
@@ -5232,6 +5635,10 @@ unsafe extern "system" fn omnibox_subclass_proc(
                 let _ = PostMessageW(parent, WM_APP_OMNIBOX_NAV_LIST, WPARAM((-1isize) as usize), LPARAM(0));
                 return LRESULT(0);
             }
+            if !ctrl && vk == VK_TAB.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_TAB, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
             if ctrl && vk == 0x41 {
                 SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
                 return LRESULT(0);
@@ -5245,7 +5652,7 @@ unsafe extern "system" fn omnibox_subclass_proc(
                 (true, false, 0x48) => Some(SHORTCUT_HISTORY),
                 (true, false, 0x4A) => Some(SHORTCUT_DOWNLOADS),
                 (true, false, 0x4B) | (true, true, 0x50) => Some(SHORTCUT_COMMAND_PALETTE),
-                (true, false, 0x4C) => Some(SHORTCUT_FOCUS_OMNIBOX),
+                (true, false, 0x4C) | (true, false, 0x45) => Some(SHORTCUT_FOCUS_OMNIBOX),
                 (true, false, 0x52) => Some(SHORTCUT_RELOAD),
                 (false, false, k) if k == VK_F5.0 as u32 => Some(SHORTCUT_RELOAD),
                 (true, false, k) if k == VK_TAB.0 as u32 => Some(SHORTCUT_NEXT_TAB),
