@@ -338,6 +338,119 @@ struct SuggestionItem {
     action: SuggestionAction,
 }
 
+struct SharedRuntime {
+    config: Rc<RefCell<AppConfig>>,
+    vault: Rc<RefCell<PasswordVault>>,
+    adblock: Rc<RefCell<AdblockService>>,
+    env: Rc<RefCell<Option<ICoreWebView2Environment>>>,
+    events: EventQueue,
+    next_tab_id: Rc<Cell<u64>>,
+    ram_shared: Arc<Mutex<MemoryStats>>,
+    ram_stop: Arc<AtomicBool>,
+    ram_hwnds: Arc<Mutex<Vec<isize>>>,
+    webview_browser_pid: Arc<AtomicU32>,
+    update_shared: Arc<Mutex<UpdateState>>,
+    windows: Rc<RefCell<Vec<HWND>>>,
+}
+
+thread_local! {
+    static SHARED_RUNTIME: RefCell<Option<Rc<SharedRuntime>>> = const { RefCell::new(None) };
+}
+
+impl SharedRuntime {
+    fn get_or_init(hwnd: HWND) -> (Rc<Self>, bool) {
+        SHARED_RUNTIME.with(|slot| {
+            if let Some(existing) = slot.borrow().as_ref() {
+                existing.windows.borrow_mut().push(hwnd);
+                if let Ok(mut g) = existing.ram_hwnds.lock() {
+                    g.push(hwnd.0 as isize);
+                }
+                return (Rc::clone(existing), false);
+            }
+
+            let mut config = AppConfig::load();
+            let mut vault = PasswordVault::load();
+            if !config.saved_passwords.is_empty() {
+                let legacy = std::mem::take(&mut config.saved_passwords);
+                vault.merge(legacy);
+                config.save();
+            }
+            let adblock = AdblockService::new(
+                config.adblock_enabled,
+                config.malware_protection,
+                config.adblock_total_blocked,
+            );
+            let env = Rc::new(RefCell::new(None));
+            let _ = init_webview_environment(hwnd, Rc::clone(&env));
+            let webview_browser_pid = Arc::new(AtomicU32::new(0));
+            let ram_stats = sample_memory_stats(0);
+            let ram_shared = Arc::new(Mutex::new(ram_stats));
+            let ram_stop = Arc::new(AtomicBool::new(false));
+            let ram_hwnds = Arc::new(Mutex::new(vec![hwnd.0 as isize]));
+
+            // Single shared background RAM monitor thread across all browser windows
+            {
+                let shared = Arc::clone(&ram_shared);
+                let stop = Arc::clone(&ram_stop);
+                let wv_pid = Arc::clone(&webview_browser_pid);
+                let hwnds = Arc::clone(&ram_hwnds);
+                std::thread::spawn(move || {
+                    let mut last_pair = (
+                        ram_stats.shell_mb.round() as i64,
+                        ram_stats.webview_mb.round() as i64,
+                    );
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(2500));
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let stats = sample_memory_stats(wv_pid.load(Ordering::Relaxed));
+                        let cur_pair = (
+                            stats.shell_mb.round() as i64,
+                            stats.webview_mb.round() as i64,
+                        );
+                        if let Ok(mut g) = shared.lock() {
+                            *g = stats;
+                        }
+                        if cur_pair != last_pair {
+                            last_pair = cur_pair;
+                            let targets: Vec<isize> =
+                                hwnds.lock().map(|g| g.clone()).unwrap_or_default();
+                            for raw in targets {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(raw as _),
+                                        WM_APP_RAM_UPDATED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            let rt = Rc::new(Self {
+                config: Rc::new(RefCell::new(config)),
+                vault: Rc::new(RefCell::new(vault)),
+                adblock,
+                env,
+                events: Rc::new(RefCell::new(Vec::new())),
+                next_tab_id: Rc::new(Cell::new(1)),
+                ram_shared,
+                ram_stop,
+                ram_hwnds,
+                webview_browser_pid,
+                update_shared: Arc::new(Mutex::new(UpdateState::Idle)),
+                windows: Rc::new(RefCell::new(vec![hwnd])),
+            });
+            *slot.borrow_mut() = Some(Rc::clone(&rt));
+            (rt, true)
+        })
+    }
+}
+
 struct BrowserApp {
     hwnd: HWND,
     omnibox: HWND,
@@ -368,7 +481,9 @@ struct BrowserApp {
     tabs: Vec<Tab>,
     active_tab: usize,
     active_tab_id: Rc<Cell<u64>>,
-    next_tab_id: u64,
+    next_tab_id: Rc<Cell<u64>>,
+    windows: Rc<RefCell<Vec<HWND>>>,
+    ram_hwnds: Arc<Mutex<Vec<isize>>>,
     closed_tabs: Vec<ClosedTab>,
 
     suppress_omnibox_change: bool,
@@ -413,20 +528,7 @@ struct BrowserApp {
 
 impl BrowserApp {
     fn new(hwnd: HWND) -> Box<Self> {
-        let mut config = AppConfig::load();
-        let mut vault = PasswordVault::load();
-        // Migrate any legacy plaintext passwords into DPAPI vault.bin immediately
-        if !config.saved_passwords.is_empty() {
-            let legacy = std::mem::take(&mut config.saved_passwords);
-            vault.merge(legacy);
-            config.save();
-        }
-
-        let adblock = AdblockService::new(
-            config.adblock_enabled,
-            config.malware_protection,
-            config.adblock_total_blocked,
-        );
+        let (shared, is_primary) = SharedRuntime::get_or_init(hwnd);
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
 
         let font_mem_handle = unsafe {
@@ -623,51 +725,11 @@ impl BrowserApp {
             lb
         };
 
-        let env = Rc::new(RefCell::new(None));
-        let _ = init_webview_environment(hwnd, Rc::clone(&env));
-        let webview_browser_pid = Arc::new(AtomicU32::new(0));
-        let ram_stats = sample_memory_stats(0);
-        let ram_shared = Arc::new(Mutex::new(ram_stats));
-        let ram_stop = Arc::new(AtomicBool::new(false));
-
-        // Background RAM monitor thread — zero UI-thread stalls during scrolling & benchmarks
-        {
-            let shared = Arc::clone(&ram_shared);
-            let stop = Arc::clone(&ram_stop);
-            let wv_pid = Arc::clone(&webview_browser_pid);
-            let hwnd_raw = hwnd.0 as isize;
-            std::thread::spawn(move || {
-                let mut last_pair = (
-                    ram_stats.shell_mb.round() as i64,
-                    ram_stats.webview_mb.round() as i64,
-                );
-                while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(2500));
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let stats = sample_memory_stats(wv_pid.load(Ordering::Relaxed));
-                    let cur_pair = (
-                        stats.shell_mb.round() as i64,
-                        stats.webview_mb.round() as i64,
-                    );
-                    if let Ok(mut g) = shared.lock() {
-                        *g = stats;
-                    }
-                    if cur_pair != last_pair {
-                        last_pair = cur_pair;
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(hwnd_raw as _),
-                                WM_APP_RAM_UPDATED,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                }
-            });
-        }
+        let ram_stats = shared
+            .ram_shared
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| sample_memory_stats(0));
 
         let (icon_big_raw, icon_small_raw) = unsafe {
             let big = LoadImageW(hinst, PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
@@ -698,15 +760,17 @@ impl BrowserApp {
             font_mem_handle,
             brush_input_bg,
             brush_popup_bg,
-            config: Rc::new(RefCell::new(config)),
-            vault: Rc::new(RefCell::new(vault)),
-            adblock,
-            env,
-            events: Rc::new(RefCell::new(Vec::new())),
+            config: Rc::clone(&shared.config),
+            vault: Rc::clone(&shared.vault),
+            adblock: Rc::clone(&shared.adblock),
+            env: Rc::clone(&shared.env),
+            events: Rc::clone(&shared.events),
             tabs: Vec::new(),
             active_tab: 0,
             active_tab_id: Rc::new(Cell::new(0)),
-            next_tab_id: 1,
+            next_tab_id: Rc::clone(&shared.next_tab_id),
+            windows: Rc::clone(&shared.windows),
+            ram_hwnds: Arc::clone(&shared.ram_hwnds),
             closed_tabs: Vec::new(),
             suppress_omnibox_change: false,
             suggest_items: Vec::new(),
@@ -716,9 +780,9 @@ impl BrowserApp {
             palette_items: Vec::new(),
             find_visible: false,
             ram_stats,
-            ram_shared,
-            ram_stop,
-            webview_browser_pid,
+            ram_shared: Arc::clone(&shared.ram_shared),
+            ram_stop: Arc::clone(&shared.ram_stop),
+            webview_browser_pid: Arc::clone(&shared.webview_browser_pid),
             status_toast: None,
             hover_target: HitTarget::None,
             hit_rects: Vec::new(),
@@ -731,7 +795,7 @@ impl BrowserApp {
             pending_download: None,
             pending_permission: None,
             pending_password: None,
-            update_shared: Arc::new(Mutex::new(UpdateState::Idle)),
+            update_shared: Arc::clone(&shared.update_shared),
             update_available: None,
             update_downloading: None,
             icon_big_raw,
@@ -753,17 +817,19 @@ impl BrowserApp {
             SetWindowLongPtrW(palette_popup, GWLP_USERDATA, raw_ptr);
         }
 
-        if !AdblockService::has_downloaded_lists() {
-            app.update_adblock_lists();
-        }
-        if app.config.borrow().auto_check_updates {
-            spawn_update_check(
-                hwnd.0 as isize,
-                WM_APP_UPDATE_STATE,
-                Arc::clone(&app.update_shared),
-                4500,
-                false,
-            );
+        if is_primary {
+            if !AdblockService::has_downloaded_lists() {
+                app.update_adblock_lists();
+            }
+            if app.config.borrow().auto_check_updates {
+                spawn_update_check(
+                    hwnd.0 as isize,
+                    WM_APP_UPDATE_STATE,
+                    Arc::clone(&app.update_shared),
+                    4500,
+                    false,
+                );
+            }
         }
 
         app
@@ -1784,9 +1850,9 @@ impl BrowserApp {
 
         if should_restore && !saved_tabs.is_empty() {
             for st in saved_tabs {
-                let id = self.next_tab_id;
-                self.next_tab_id += 1;
-                let mut tab = Tab::new(id, st.url);
+                let id = self.next_tab_id.get();
+                self.next_tab_id.set(id + 1);
+                let mut tab = Tab::new(id, st.url, self.hwnd.0 as isize);
                 tab.title = st.title;
                 tab.state = TabState::HardDiscarded;
                 self.tabs.push(tab);
@@ -1822,8 +1888,8 @@ impl BrowserApp {
         is_private: bool,
     ) {
         let target_url = url.unwrap_or_else(|| self.config.borrow().home_url.clone());
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let id = self.next_tab_id.get();
+        self.next_tab_id.set(id + 1);
         self.active_tab_id.set(id);
 
         let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
@@ -1863,7 +1929,8 @@ impl BrowserApp {
             self.schedule_pip_adoption();
         }
 
-        let mut tab = Tab::new(id, target_url.clone());
+        let mut tab = Tab::new(id, target_url.clone(), self.hwnd.0 as isize);
+        let owner_hwnd = Rc::clone(&tab.owner_hwnd);
         tab.is_private = is_private;
         if target_url == "lite://settings" {
             tab.title = "Settings".to_string();
@@ -1886,7 +1953,7 @@ impl BrowserApp {
 
         if let Some(env) = self.env.borrow().clone() {
             create_tab_webview(
-                self.hwnd,
+                owner_hwnd,
                 env,
                 id,
                 target_url,
@@ -2024,9 +2091,15 @@ impl BrowserApp {
         }
 
         if let Some((tab_id, url, is_private)) = need_recreate {
+            let owner_hwnd = self
+                .tabs
+                .get(index)
+                .map(|t| Rc::clone(&t.owner_hwnd))
+                .unwrap_or_else(|| Rc::new(Cell::new(self.hwnd.0 as isize)));
+            owner_hwnd.set(self.hwnd.0 as isize);
             if let Some(env) = self.env.borrow().clone() {
                 create_tab_webview(
-                    self.hwnd,
+                    owner_hwnd,
                     env,
                     tab_id,
                     url,
@@ -2914,10 +2987,23 @@ impl BrowserApp {
     }
 
     fn process_webview_events(&mut self) {
-        let drained: Vec<WebViewEvent> = self.events.borrow_mut().drain(..).collect();
+        let mut mine = Vec::new();
+        let mut others = Vec::new();
+        {
+            let mut q = self.events.borrow_mut();
+            for ev in q.drain(..) {
+                let tid = ev.tab_id();
+                if self.tabs.iter().any(|t| t.id == tid) {
+                    mine.push(ev);
+                } else {
+                    others.push(ev);
+                }
+            }
+            *q = others;
+        }
         let mut need_repaint = false;
 
-        for ev in drained {
+        for ev in mine {
             match ev {
                 WebViewEvent::ControllerReady {
                     tab_id,
@@ -3050,6 +3136,7 @@ impl BrowserApp {
                     }
                 }
                 WebViewEvent::DownloadUpdated {
+                    tab_id: _,
                     id,
                     filename,
                     path,
@@ -3154,6 +3241,7 @@ impl BrowserApp {
                     need_repaint = true;
                 }
                 WebViewEvent::PermissionConfirmRequested {
+                    tab_id: _,
                     site,
                     domain,
                     kind_name,
@@ -3178,7 +3266,7 @@ impl BrowserApp {
                     self.update_layout();
                     need_repaint = true;
                 }
-                WebViewEvent::OpenNewTab { url } => {
+                WebViewEvent::OpenNewTab { tab_id: _, url } => {
                     self.open_new_tab(Some(url), false);
                     need_repaint = true;
                 }
@@ -4092,8 +4180,14 @@ impl BrowserApp {
             }
             HitTarget::BannerAllowDownload => {
                 if let Some(pd) = self.pending_download.take() {
+                    let oh = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == pd.tab_id)
+                        .map(|t| Rc::clone(&t.owner_hwnd))
+                        .unwrap_or_else(|| Rc::new(Cell::new(self.hwnd.0 as isize)));
                     attach_download_tracking(
-                        self.hwnd,
+                        oh,
                         pd.tab_id,
                         &pd.args,
                         pd.filename,
@@ -4285,6 +4379,79 @@ impl BrowserApp {
         }
     }
 
+    /// Removes a tab from this window WITHOUT closing its WebView2 controller so it can be
+    /// seamlessly reparented into another window in the same process with zero reload.
+    fn detach_tab_for_transfer(&mut self, index: usize) -> Option<Tab> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let tab = self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            self.active_tab_id.set(0);
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        } else {
+            let next_active = if index <= self.active_tab {
+                self.active_tab.saturating_sub(1).min(self.tabs.len() - 1)
+            } else {
+                self.active_tab.min(self.tabs.len() - 1)
+            };
+            self.active_tab = next_active;
+            self.switch_to_tab(next_active);
+        }
+        Some(tab)
+    }
+
+    /// Adopts a live `Tab` from another window in this process via `ICoreWebView2Controller::SetParentWindow`,
+    /// preserving the exact DOM, playing video, scroll position, and form inputs with ZERO reload!
+    fn adopt_live_tab(&mut self, mut tab: Tab) {
+        for existing in &self.tabs {
+            if let Some(ctrl) = &existing.controller {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
+        }
+        tab.owner_hwnd.set(self.hwnd.0 as isize);
+        tab.last_active = Instant::now();
+        let bounds = self.content_rect();
+        if let Some(ctrl) = &tab.controller {
+            unsafe {
+                let _ = ctrl.SetParentWindow(self.hwnd);
+                let _ = ctrl.SetBounds(bounds);
+                let _ = ctrl.SetIsVisible(true);
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+        } else if tab.state == TabState::HardDiscarded {
+            tab.state = TabState::Active;
+            if let Some(env) = self.env.borrow().clone() {
+                create_tab_webview(
+                    Rc::clone(&tab.owner_hwnd),
+                    env,
+                    tab.id,
+                    tab.url.clone(),
+                    bounds,
+                    true,
+                    tab.is_private,
+                    Rc::clone(&self.adblock),
+                    Rc::clone(&self.config),
+                    Rc::clone(&self.vault),
+                    Rc::clone(&self.events),
+                );
+            }
+        }
+        let tid = tab.id;
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.active_tab_id.set(tid);
+        self.sync_omnibox_from_active_tab();
+        self.update_window_title();
+        self.update_layout();
+        self.repaint();
+    }
+
     fn finish_tab_drag(&mut self, x: i32, y: i32) {
         let Some(drag) = self.tab_drag.take() else {
             return;
@@ -4298,47 +4465,73 @@ impl BrowserApp {
             return;
         }
 
-        let url = self.tabs[drag.index].url.clone();
-        let is_private = self.tabs[drag.index].is_private;
-
         if let Some(target_hwnd) = drag.target_window {
-            // Merge dragged tab into the target LiteBrowser RS window via WM_COPYDATA
-            let payload = format!("{}|{}", if is_private { 1 } else { 0 }, url);
-            let bytes = payload.as_bytes();
-            let cds = COPYDATASTRUCT {
-                dwData: COPYDATA_MERGE_TAB,
-                cbData: bytes.len() as u32,
-                lpData: bytes.as_ptr() as *mut _,
-            };
-            let accepted = unsafe {
-                SendMessageW(
-                    target_hwnd,
-                    WM_COPYDATA,
-                    WPARAM(self.hwnd.0 as usize),
-                    LPARAM(&cds as *const COPYDATASTRUCT as isize),
-                )
-                .0 != 0
-            };
-            if accepted {
-                self.close_tab(drag.index);
+            let is_same_process = self.windows.borrow().contains(&target_hwnd);
+            if is_same_process {
+                // ZERO-RELOAD live reparenting into the target window in this same process!
+                if let Some(tab) = self.detach_tab_for_transfer(drag.index) {
+                    unsafe {
+                        let target_ptr =
+                            GetWindowLongPtrW(target_hwnd, GWLP_USERDATA) as *mut BrowserApp;
+                        if !target_ptr.is_null() {
+                            (*target_ptr).adopt_live_tab(tab);
+                            if IsIconic(target_hwnd).as_bool() {
+                                let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                            }
+                            let _ = SetForegroundWindow(target_hwnd);
+                        }
+                    }
+                }
+            } else {
+                // Cross-process fallback if the user manually launched a second .exe
+                let url = self.tabs[drag.index].url.clone();
+                let is_private = self.tabs[drag.index].is_private;
+                let payload = format!("{}|{}", if is_private { 1 } else { 0 }, url);
+                let bytes = payload.as_bytes();
+                let cds = COPYDATASTRUCT {
+                    dwData: COPYDATA_MERGE_TAB,
+                    cbData: bytes.len() as u32,
+                    lpData: bytes.as_ptr() as *mut _,
+                };
+                let accepted = unsafe {
+                    SendMessageW(
+                        target_hwnd,
+                        WM_COPYDATA,
+                        WPARAM(self.hwnd.0 as usize),
+                        LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                    )
+                    .0 != 0
+                };
+                if accepted {
+                    self.close_tab(drag.index);
+                }
             }
         } else if self.tabs.len() > 1 {
-            // Tear off into a brand-new LiteBrowser RS window positioned right at the drop point
+            // ZERO-RELOAD tear-off into a new in-process browser window positioned at drop point!
             let mut screen_pt = POINT { x, y };
+            let mut wr = RECT::default();
             unsafe {
                 let _ = ClientToScreen(self.hwnd, &mut screen_pt);
+                let _ = GetWindowRect(self.hwnd, &mut wr);
             }
-            if let Ok(exe) = std::env::current_exe() {
-                let mut cmd = std::process::Command::new(exe);
-                cmd.arg("--detach")
-                    .arg(format!("--window-x={}", (screen_pt.x - 140).max(0)))
-                    .arg(format!("--window-y={}", (screen_pt.y - 20).max(0)));
-                if is_private {
-                    cmd.arg("--private");
-                }
-                cmd.arg(&url);
-                if cmd.spawn().is_ok() {
-                    self.close_tab(drag.index);
+            let win_w = (wr.right - wr.left).clamp(720, 1280);
+            let win_h = (wr.bottom - wr.top).clamp(520, 860);
+            let drop_x = (screen_pt.x - 140).max(0);
+            let drop_y = (screen_pt.y - 20).max(0);
+
+            if let Some(tab) = self.detach_tab_for_transfer(drag.index) {
+                unsafe {
+                    let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                    if let Some(new_hwnd) =
+                        create_browser_window_hwnd(hinst, drop_x, drop_y, win_w, win_h, false)
+                    {
+                        let new_ptr =
+                            GetWindowLongPtrW(new_hwnd, GWLP_USERDATA) as *mut BrowserApp;
+                        if !new_ptr.is_null() {
+                            (*new_ptr).adopt_live_tab(tab);
+                        }
+                        let _ = SetForegroundWindow(new_hwnd);
+                    }
                 }
             }
         }
@@ -6167,7 +6360,15 @@ impl BrowserApp {
 
 impl Drop for BrowserApp {
     fn drop(&mut self) {
-        self.ram_stop.store(true, Ordering::Relaxed);
+        self.windows.borrow_mut().retain(|&h| h != self.hwnd);
+        if let Ok(mut g) = self.ram_hwnds.lock() {
+            let me = self.hwnd.0 as isize;
+            g.retain(|&raw| raw != me);
+        }
+        let is_last_window = self.windows.borrow().is_empty();
+        if is_last_window {
+            self.ram_stop.store(true, Ordering::Relaxed);
+        }
         if let Some(pd) = self.pending_download.take() {
             unsafe {
                 let _ = pd.args.SetCancel(true);
@@ -6180,8 +6381,9 @@ impl Drop for BrowserApp {
                 let _ = pp.deferral.Complete();
             }
         }
-        // Save session tabs for Lazy Session Restore + adblock stats
-        {
+        // Only save session tabs when the last window closes (so closing a merged/empty window
+        // never wipes out the tabs still open in your remaining window!)
+        if is_last_window {
             let mut cfg = self.config.borrow_mut();
             cfg.adblock_total_blocked = self.adblock.borrow().total_blocked();
             cfg.session_tabs = self
@@ -6228,6 +6430,79 @@ fn brighten(col: COLORREF, delta: u8) -> COLORREF {
     let g = (((col.0 >> 8) & 0xFF) as u8).saturating_add(delta);
     let b = (((col.0 >> 16) & 0xFF) as u8).saturating_add(delta);
     rgb(r, g, b)
+}
+
+unsafe fn create_browser_window_hwnd(
+    hinstance: HINSTANCE,
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    maximized: bool,
+) -> Option<HWND> {
+    let hwnd = CreateWindowExW(
+        Default::default(),
+        w!("LiteBrowserRSWindowClass"),
+        w!("LiteBrowser RS"),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        None,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+
+    if let Ok(big_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
+    {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(big_ico.0 as isize),
+        );
+    }
+    if let Ok(sm_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(sm_ico.0 as isize),
+        );
+    }
+    apply_app_identity_to_window(hwnd);
+
+    let dark_mode: i32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark_mode as *const _ as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
+    };
+    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        0,
+        0,
+        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+    );
+
+    let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+    Some(hwnd)
 }
 
 fn main() {
@@ -6303,65 +6578,15 @@ fn main() {
             (CW_USEDEFAULT, CW_USEDEFAULT)
         };
 
-        let hwnd = CreateWindowExW(
-            Default::default(),
-            class_name,
-            w!("LiteBrowser RS"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        let _hwnd = create_browser_window_hwnd(
+            hinstance,
             win_x,
             win_y,
             win_w,
             win_h,
-            None,
-            None,
-            hinstance,
-            None,
+            init_cfg.window_maximized && !is_detached_launch,
         )
         .expect("Failed to create main window");
-
-        // Explicitly set both 32x32 (Alt+Tab/Taskbar) and 16x16 (Task Manager) icons
-        if let Ok(big_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) {
-            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_ico.0 as isize));
-        }
-        if let Ok(sm_ico) = LoadImageW(hinstance, PCWSTR(1 as _), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) {
-            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(sm_ico.0 as isize));
-        }
-        apply_app_identity_to_window(hwnd);
-
-        let dark_mode: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_mode as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
-
-        let margins = MARGINS {
-            cxLeftWidth: 0,
-            cxRightWidth: 0,
-            cyTopHeight: 1,
-            cyBottomHeight: 0,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-        );
-
-        let _ = ShowWindow(
-            hwnd,
-            if init_cfg.window_maximized && !is_detached_launch {
-                SW_MAXIMIZE
-            } else {
-                SW_SHOW
-            },
-        );
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -6873,9 +7098,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let windows_ref = Rc::clone(&app.windows);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
-            PostQuitMessage(0);
+            if windows_ref.borrow().is_empty() {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

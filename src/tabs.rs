@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Controller};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
@@ -24,6 +26,7 @@ pub struct Tab {
     pub is_muted: bool,
     pub is_private: bool,
     pub favicon: Option<HBITMAP>,
+    pub owner_hwnd: Rc<Cell<isize>>,
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
 }
@@ -39,7 +42,7 @@ impl Drop for Tab {
 }
 
 impl Tab {
-    pub fn new(id: u64, url: String) -> Self {
+    pub fn new(id: u64, url: String, owner_hwnd_raw: isize) -> Self {
         Self {
             id,
             title: "New Tab".to_string(),
@@ -55,6 +58,7 @@ impl Tab {
             is_muted: false,
             is_private: false,
             favicon: None,
+            owner_hwnd: Rc::new(Cell::new(owner_hwnd_raw)),
             controller: None,
             webview: None,
         }

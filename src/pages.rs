@@ -356,7 +356,7 @@ pub fn render_settings_html(
     let mal_checked = if cfg.malware_protection { "checked" } else { "" };
     let strip_checked = if cfg.strip_tracking_params { "checked" } else { "" };
     let upd_checked = if cfg.auto_check_updates { "checked" } else { "" };
-    let app_ver = env!("CARGO_PKG_VERSION");
+    let app_ver = crate::updater::CURRENT_VERSION;
     let perm_count = cfg.site_permissions.len();
 
     let detected = detect_installed_browsers();

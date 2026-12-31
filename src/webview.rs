@@ -10,7 +10,7 @@ use crate::pages::{
 use crate::vault::{
     build_autofill_script, PasswordVault, PASSWORD_CAPTURE_SCRIPT, READER_MODE_TOGGLE_SCRIPT,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -128,6 +128,7 @@ pub enum WebViewEvent {
         tab_id: u64,
     },
     OpenNewTab {
+        tab_id: u64,
         url: String,
     },
     WebMessage {
@@ -145,6 +146,7 @@ pub enum WebViewEvent {
         hbitmap_raw: isize,
     },
     DownloadUpdated {
+        tab_id: u64,
         id: u64,
         filename: String,
         path: String,
@@ -162,6 +164,7 @@ pub enum WebViewEvent {
         deferral: ICoreWebView2Deferral,
     },
     PermissionConfirmRequested {
+        tab_id: u64,
         site: String,
         domain: String,
         kind_name: String,
@@ -174,6 +177,31 @@ pub enum WebViewEvent {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
     },
+}
+
+impl WebViewEvent {
+    pub fn tab_id(&self) -> u64 {
+        match self {
+            WebViewEvent::TitleChanged { tab_id, .. }
+            | WebViewEvent::UrlChanged { tab_id, .. }
+            | WebViewEvent::NavigationStarting { tab_id, .. }
+            | WebViewEvent::NavigationCompleted { tab_id, .. }
+            | WebViewEvent::ResourceBlocked { tab_id }
+            | WebViewEvent::OpenNewTab { tab_id, .. }
+            | WebViewEvent::WebMessage { tab_id, .. }
+            | WebViewEvent::AudioStateChanged { tab_id, .. }
+            | WebViewEvent::FaviconReady { tab_id, .. }
+            | WebViewEvent::DownloadUpdated { tab_id, .. }
+            | WebViewEvent::DownloadConfirmRequested { tab_id, .. }
+            | WebViewEvent::PermissionConfirmRequested { tab_id, .. }
+            | WebViewEvent::ControllerReady { tab_id, .. } => *tab_id,
+        }
+    }
+}
+
+#[inline]
+fn owner_hwnd_val(owner: &Cell<isize>) -> HWND {
+    HWND(owner.get() as _)
 }
 
 pub type EventQueue = Rc<RefCell<Vec<WebViewEvent>>>;
@@ -249,7 +277,7 @@ pub fn navigate_or_internal(
 }
 
 pub fn create_tab_webview(
-    hwnd: HWND,
+    owner_hwnd: Rc<Cell<isize>>,
     env: ICoreWebView2Environment,
     tab_id: u64,
     initial_url: String,
@@ -261,6 +289,7 @@ pub fn create_tab_webview(
     vault_ref: Rc<RefCell<PasswordVault>>,
     events: EventQueue,
 ) {
+    let init_hwnd = owner_hwnd_val(&owner_hwnd);
     let env_clone = env.clone();
     let cached_source_url = Rc::new(RefCell::new(initial_url.clone()));
 
@@ -335,6 +364,7 @@ pub fn create_tab_webview(
                 let env_net = env_clone.clone();
                 let events_net = Rc::clone(&events);
                 let src_net = Rc::clone(&cached_source_url);
+                let oh_net = Rc::clone(&owner_hwnd);
                 let mut token = std::mem::zeroed();
                 let _ = webview.add_WebResourceRequested(
                     &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -389,7 +419,7 @@ pub fn create_tab_webview(
                                 .borrow_mut()
                                 .push(WebViewEvent::ResourceBlocked { tab_id });
                             let _ = PostMessageW(
-                                hwnd,
+                                owner_hwnd_val(&oh_net),
                                 WM_APP_TAB_UPDATED,
                                 WPARAM(tab_id as usize),
                                 LPARAM(0),
@@ -402,6 +432,7 @@ pub fn create_tab_webview(
 
                 // WebMessageReceived with source URL captured for strict origin validation
                 let events_msg = Rc::clone(&events);
+                let oh_msg = Rc::clone(&owner_hwnd);
                 let _ = webview.add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args {
@@ -420,7 +451,7 @@ pub fn create_tab_webview(
                                     json,
                                 });
                                 let _ = PostMessageW(
-                                    hwnd,
+                                    owner_hwnd_val(&oh_msg),
                                     WM_APP_TAB_UPDATED,
                                     WPARAM(tab_id as usize),
                                     LPARAM(0),
@@ -436,6 +467,7 @@ pub fn create_tab_webview(
                 // Uses silent in-browser custom dark banner via ICoreWebView2Deferral (zero MessageBoxW popups!)
                 let cfg_perm = Rc::clone(&config_ref);
                 let events_perm = Rc::clone(&events);
+                let oh_perm = Rc::clone(&owner_hwnd);
                 let _ = webview.add_PermissionRequested(
                     &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else {
@@ -465,6 +497,7 @@ pub fn create_tab_webview(
                             events_perm
                                 .borrow_mut()
                                 .push(WebViewEvent::PermissionConfirmRequested {
+                                    tab_id,
                                     site,
                                     domain: dom,
                                     kind_name,
@@ -473,7 +506,7 @@ pub fn create_tab_webview(
                                     deferral,
                                 });
                             let _ = PostMessageW(
-                                hwnd,
+                                owner_hwnd_val(&oh_perm),
                                 WM_APP_TAB_UPDATED,
                                 WPARAM(tab_id as usize),
                                 LPARAM(0),
@@ -490,6 +523,7 @@ pub fn create_tab_webview(
                 if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
                     let events_dl = Rc::clone(&events);
                     let src_dl = Rc::clone(&cached_source_url);
+                    let oh_dl = Rc::clone(&owner_hwnd);
                     let _ = wv4.add_DownloadStarting(
                         &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                             if let Some(args) = args {
@@ -531,7 +565,7 @@ pub fn create_tab_webview(
                                             },
                                         );
                                         let _ = PostMessageW(
-                                            hwnd,
+                                            owner_hwnd_val(&oh_dl),
                                             WM_APP_TAB_UPDATED,
                                             WPARAM(tab_id as usize),
                                             LPARAM(0),
@@ -541,7 +575,7 @@ pub fn create_tab_webview(
                                 }
 
                                 attach_download_tracking(
-                                    hwnd,
+                                    Rc::clone(&oh_dl),
                                     tab_id,
                                     &args,
                                     fname,
@@ -558,10 +592,12 @@ pub fn create_tab_webview(
                 // Native WebView2 FaviconChanged -> decode PNG stream to HBITMAP for tab icons
                 if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
                     let events_fav = Rc::clone(&events);
+                    let oh_fav = Rc::clone(&owner_hwnd);
                     let wv15_cb = wv15.clone();
                     let _ = wv15.add_FaviconChanged(
                         &FaviconChangedEventHandler::create(Box::new(move |_, _| {
                             let ev_inner = Rc::clone(&events_fav);
+                            let oh_inner = Rc::clone(&oh_fav);
                             let _ = wv15_cb.GetFavicon(
                                 COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
                                 &GetFaviconCompletedHandler::create(Box::new(
@@ -578,7 +614,7 @@ pub fn create_tab_webview(
                                                         },
                                                     );
                                                     let _ = PostMessageW(
-                                                        hwnd,
+                                                        owner_hwnd_val(&oh_inner),
                                                         WM_APP_TAB_UPDATED,
                                                         WPARAM(tab_id as usize),
                                                         LPARAM(0),
@@ -598,6 +634,7 @@ pub fn create_tab_webview(
 
                 // Document title changed
                 let events_title = Rc::clone(&events);
+                let oh_title = Rc::clone(&owner_hwnd);
                 let _ = webview.add_DocumentTitleChanged(
                     &DocumentTitleChangedEventHandler::create(Box::new(move |wv, _| {
                         if let Some(wv) = wv {
@@ -608,7 +645,7 @@ pub fn create_tab_webview(
                                     .borrow_mut()
                                     .push(WebViewEvent::TitleChanged { tab_id, title });
                                 let _ = PostMessageW(
-                                    hwnd,
+                                    owner_hwnd_val(&oh_title),
                                     WM_APP_TAB_UPDATED,
                                     WPARAM(tab_id as usize),
                                     LPARAM(0),
@@ -623,6 +660,7 @@ pub fn create_tab_webview(
                 // Source (URL) changed
                 let events_src = Rc::clone(&events);
                 let src_changed = Rc::clone(&cached_source_url);
+                let oh_src = Rc::clone(&owner_hwnd);
                 let _ = webview.add_SourceChanged(
                     &SourceChangedEventHandler::create(Box::new(move |wv, _| {
                         if let Some(wv) = wv {
@@ -635,7 +673,7 @@ pub fn create_tab_webview(
                                         .borrow_mut()
                                         .push(WebViewEvent::UrlChanged { tab_id, url });
                                     let _ = PostMessageW(
-                                        hwnd,
+                                        owner_hwnd_val(&oh_src),
                                         WM_APP_TAB_UPDATED,
                                         WPARAM(tab_id as usize),
                                         LPARAM(0),
@@ -653,6 +691,7 @@ pub fn create_tab_webview(
                 let src_nav_start = Rc::clone(&cached_source_url);
                 let adblock_nav = Rc::clone(&adblock);
                 let cfg_nav_start = Rc::clone(&config_ref);
+                let oh_nav_start = Rc::clone(&owner_hwnd);
                 let _ = webview.add_NavigationStarting(
                     &NavigationStartingEventHandler::create(Box::new(move |wv, args| {
                         let Some(args) = args else {
@@ -729,7 +768,7 @@ pub fn create_tab_webview(
                             .borrow_mut()
                             .push(WebViewEvent::NavigationStarting { tab_id, url });
                         let _ = PostMessageW(
-                            hwnd,
+                            owner_hwnd_val(&oh_nav_start),
                             WM_APP_TAB_UPDATED,
                             WPARAM(tab_id as usize),
                             LPARAM(0),
@@ -743,6 +782,7 @@ pub fn create_tab_webview(
                 let events_nav_done = Rc::clone(&events);
                 let adblock_cos = Rc::clone(&adblock);
                 let cfg_nav = Rc::clone(&config_ref);
+                let oh_nav_done = Rc::clone(&owner_hwnd);
                 let vault_nav = Rc::clone(&vault_ref);
                 let src_nav_done = Rc::clone(&cached_source_url);
                 let _ = webview.add_NavigationCompleted(
@@ -803,7 +843,7 @@ pub fn create_tab_webview(
                                     url,
                                 });
                             let _ = PostMessageW(
-                                hwnd,
+                                owner_hwnd_val(&oh_nav_done),
                                 WM_APP_TAB_UPDATED,
                                 WPARAM(tab_id as usize),
                                 LPARAM(0),
@@ -817,6 +857,7 @@ pub fn create_tab_webview(
                 // Per-tab audio playing & mute status
                 if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
                     let events_aud = Rc::clone(&events);
+                    let oh_aud = Rc::clone(&owner_hwnd);
                     let wv8_a = wv8.clone();
                     let _ = wv8.add_IsDocumentPlayingAudioChanged(
                         &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |_, _| {
@@ -830,7 +871,7 @@ pub fn create_tab_webview(
                                 muted: muted.as_bool(),
                             });
                             let _ = PostMessageW(
-                                hwnd,
+                                owner_hwnd_val(&oh_aud),
                                 WM_APP_TAB_UPDATED,
                                 WPARAM(tab_id as usize),
                                 LPARAM(0),
@@ -841,6 +882,7 @@ pub fn create_tab_webview(
                     );
 
                     let events_mut = Rc::clone(&events);
+                    let oh_mut = Rc::clone(&owner_hwnd);
                     let wv8_m = wv8.clone();
                     let _ = wv8.add_IsMutedChanged(
                         &IsMutedChangedEventHandler::create(Box::new(move |_, _| {
@@ -854,7 +896,7 @@ pub fn create_tab_webview(
                                 muted: muted.as_bool(),
                             });
                             let _ = PostMessageW(
-                                hwnd,
+                                owner_hwnd_val(&oh_mut),
                                 WM_APP_TAB_UPDATED,
                                 WPARAM(tab_id as usize),
                                 LPARAM(0),
@@ -867,6 +909,7 @@ pub fn create_tab_webview(
 
                 // Intercept target=_blank / window.open -> open as new tab
                 let events_new_win = Rc::clone(&events);
+                let oh_new_win = Rc::clone(&owner_hwnd);
                 let _ = webview.add_NewWindowRequested(
                     &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args {
@@ -876,8 +919,13 @@ pub fn create_tab_webview(
                                 let _ = args.SetHandled(true);
                                 events_new_win
                                     .borrow_mut()
-                                    .push(WebViewEvent::OpenNewTab { url });
-                                let _ = PostMessageW(hwnd, WM_APP_NEW_TAB_URL, WPARAM(0), LPARAM(0));
+                                    .push(WebViewEvent::OpenNewTab { tab_id, url });
+                                let _ = PostMessageW(
+                                    owner_hwnd_val(&oh_new_win),
+                                    WM_APP_NEW_TAB_URL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
                             }
                         }
                         Ok(())
@@ -886,6 +934,7 @@ pub fn create_tab_webview(
                 );
 
                 // Keyboard shortcuts while WebView2 has focus
+                let oh_keys = Rc::clone(&owner_hwnd);
                 let _ = controller.add_AcceleratorKeyPressed(
                     &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else {
@@ -945,7 +994,12 @@ pub fn create_tab_webview(
 
                         if let Some(sc) = shortcut {
                             let _ = args.SetHandled(true);
-                            let _ = PostMessageW(hwnd, WM_APP_SHORTCUT, WPARAM(sc), LPARAM(0));
+                            let _ = PostMessageW(
+                                owner_hwnd_val(&oh_keys),
+                                WM_APP_SHORTCUT,
+                                WPARAM(sc),
+                                LPARAM(0),
+                            );
                         }
                         Ok(())
                     })),
@@ -965,7 +1019,12 @@ pub fn create_tab_webview(
                     controller,
                     webview,
                 });
-                let _ = PostMessageW(hwnd, WM_APP_TAB_UPDATED, WPARAM(tab_id as usize), LPARAM(0));
+                let _ = PostMessageW(
+                    owner_hwnd_val(&owner_hwnd),
+                    WM_APP_TAB_UPDATED,
+                    WPARAM(tab_id as usize),
+                    LPARAM(0),
+                );
             }
             Ok(())
         },
@@ -976,12 +1035,12 @@ pub fn create_tab_webview(
             if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
                 if let Ok(opts) = env10.CreateCoreWebView2ControllerOptions() {
                     let _ = opts.SetIsInPrivateModeEnabled(true);
-                    let _ = env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, &handler);
+                    let _ = env10.CreateCoreWebView2ControllerWithOptions(init_hwnd, &opts, &handler);
                     return;
                 }
             }
         }
-        let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
+        let _ = env.CreateCoreWebView2Controller(init_hwnd, &handler);
     }
 }
 
@@ -1197,7 +1256,7 @@ pub fn toggle_tab_mute(webview: &ICoreWebView2) -> bool {
 /// Hooks BytesReceivedChanged + StateChanged on an approved download operation
 /// and marks it `"completed"` cleanly as soon as 100% is reached or StateChanged fires.
 pub fn attach_download_tracking(
-    hwnd: HWND,
+    owner_hwnd: Rc<Cell<isize>>,
     tab_id: u64,
     args: &ICoreWebView2DownloadStartingEventArgs,
     fname: String,
@@ -1220,6 +1279,7 @@ pub fn attach_download_tracking(
         let total_u = total_i.max(0) as u64;
 
         events_dl.borrow_mut().push(WebViewEvent::DownloadUpdated {
+            tab_id,
             id: dl_id,
             filename: fname.clone(),
             path: path.clone(),
@@ -1228,10 +1288,16 @@ pub fn attach_download_tracking(
             received_bytes: 0,
             state: "downloading".to_string(),
         });
-        let _ = PostMessageW(hwnd, WM_APP_TAB_UPDATED, WPARAM(tab_id as usize), LPARAM(0));
+        let _ = PostMessageW(
+            owner_hwnd_val(&owner_hwnd),
+            WM_APP_TAB_UPDATED,
+            WPARAM(tab_id as usize),
+            LPARAM(0),
+        );
 
         let mut dl_tok = std::mem::zeroed();
         let ev_bytes = Rc::clone(&events_dl);
+        let oh_bytes = Rc::clone(&owner_hwnd);
         let fn_b = fname.clone();
         let p_b = path.clone();
         let u_b = dl_url.clone();
@@ -1256,6 +1322,7 @@ pub fn attach_download_tracking(
                         "downloading"
                     };
                     ev_bytes.borrow_mut().push(WebViewEvent::DownloadUpdated {
+                        tab_id,
                         id: dl_id,
                         filename: fn_b.clone(),
                         path: p_b.clone(),
@@ -1265,7 +1332,7 @@ pub fn attach_download_tracking(
                         state: st_str.to_string(),
                     });
                     let _ = PostMessageW(
-                        hwnd,
+                        owner_hwnd_val(&oh_bytes),
                         WM_APP_TAB_UPDATED,
                         WPARAM(tab_id as usize),
                         LPARAM(0),
@@ -1277,6 +1344,7 @@ pub fn attach_download_tracking(
         );
 
         let ev_state = Rc::clone(&events_dl);
+        let oh_state = Rc::clone(&owner_hwnd);
         let fn_s = fname;
         let p_s = path;
         let u_s = dl_url;
@@ -1301,6 +1369,7 @@ pub fn attach_download_tracking(
                         "downloading"
                     };
                     ev_state.borrow_mut().push(WebViewEvent::DownloadUpdated {
+                        tab_id,
                         id: dl_id,
                         filename: fn_s.clone(),
                         path: p_s.clone(),
@@ -1310,7 +1379,7 @@ pub fn attach_download_tracking(
                         state: st_str.to_string(),
                     });
                     let _ = PostMessageW(
-                        hwnd,
+                        owner_hwnd_val(&oh_state),
                         WM_APP_TAB_UPDATED,
                         WPARAM(tab_id as usize),
                         LPARAM(0),

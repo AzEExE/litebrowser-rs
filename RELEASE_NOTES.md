@@ -1,10 +1,7 @@
-## What's New in v0.1.7
+## What's New in v0.1.7.1
 
-### Startup Crash Hotfix
-- **Fixed `v0.1.6` Startup Crash (`0xC000041D`):** Guarded `draw_text()` against calling Win32 `DrawTextW` on empty strings (which triggered an access violation inside `user32.dll` when Windows DWM painted the hidden layered tab-drag pill on launch).
-- **Lightweight Crash Log Hook:** Added a zero-overhead panic hook writing any future panic details to `%LOCALAPPDATA%\LiteBrowserRS\crash.log`.
-
-### Draggable Tabs (from v0.1.6)
-- **Live Tab Reordering:** Click and drag tabs left/right in Horizontal mode or up/down in Vertical Sidebar mode.
-- **Tear Off to New Browser Window:** Drag any tab out of the tab strip to spawn a new browser process right at the drop point.
-- **Merge Into Another Browser Window:** Drag a tab over any other open LiteBrowser RS window and release to transfer it seamlessly via `WM_COPYDATA`.
+### Zero-Reload Single-Process Multi-Window Draggable Tabs
+- **Preserve Live Pages When Detaching or Merging:** Tearing a tab out into a new window or dragging it back into another LiteBrowser RS window now reparents the live WebView2 controller directly via `ICoreWebView2Controller::SetParentWindow` — **zero page reload** (playing videos, typed form text, scroll position, and live WebSockets stay completely intact).
+- **Single-Process Multi-Window (Lower RAM):** Torn-off windows now run inside the same `litebrowser-rs.exe` process, sharing one `ICoreWebView2Environment`, one `AdblockService`, one `AppConfig`/`PasswordVault`, and one background RAM monitor (~50–100 MB less RAM per extra window).
+- **Dynamic Tab Ownership & Routing:** Each tab tracks its active window dynamically so title/URL updates, downloads, permissions, `target="_blank"` links, and keyboard shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+L`, `Ctrl+E`) always route to whichever window currently owns the tab.
+- **Clean Window Lifecycle:** Merging the last tab out of a secondary window closes that window automatically without wiping the session tabs still open in your remaining browser window(s).
