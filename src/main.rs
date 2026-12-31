@@ -62,7 +62,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -79,6 +79,7 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -91,23 +92,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-    EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LR_DEFAULTCOLOR, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT,
-    WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    CW_USEDEFAULT, EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IMAGE_ICON, LBN_DBLCLK,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LR_DEFAULTCOLOR, LWA_ALPHA, MSG, NCCALCSIZE_PARAMS,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // Embedded Remix Icon 4.6.0 TrueType font
@@ -156,6 +159,7 @@ const WM_APP_SUGGESTIONS_READY: u32 = WM_APP + 29;
 const WM_APP_OMNIBOX_TAB: u32 = WM_APP + 30;
 const WM_APP_VAULT_AUTH_DONE: u32 = WM_APP + 31;
 const WM_APP_UPDATE_STATE: u32 = WM_APP + 32;
+const COPYDATA_MERGE_TAB: usize = 0x4C54_4D47; // "LTMG"
 
 const ID_OMNIBOX: u16 = 101;
 const ID_FIND_EDIT: u16 = 102;
@@ -298,6 +302,15 @@ enum PendingVaultAction {
 }
 
 #[derive(Clone, Copy)]
+struct TabDragState {
+    index: usize,
+    start_client: POINT,
+    active: bool,
+    detached: bool,
+    target_window: Option<HWND>,
+}
+
+#[derive(Clone, Copy)]
 struct ButtonRect {
     target: HitTarget,
     rect: RECT,
@@ -330,6 +343,7 @@ struct BrowserApp {
     omnibox: HWND,
     find_edit: HWND,
     suggest_popup: HWND,
+    drag_ghost: HWND,
     palette_popup: HWND,
     palette_edit: HWND,
     palette_list: HWND,
@@ -377,6 +391,7 @@ struct BrowserApp {
     last_menu_dismiss: Option<(HitTarget, Instant)>,
     vertical_tab_scroll: i32,
     dragging_sidebar: bool,
+    tab_drag: Option<TabDragState>,
     show_vertical_tabs_banner: bool,
     pending_download: Option<PendingDownload>,
     pending_permission: Option<PendingPermission>,
@@ -515,6 +530,38 @@ impl BrowserApp {
             pop
         };
 
+        // Click-through floating pill shown when dragging a tab out of the tab strip
+        let drag_ghost = unsafe {
+            let g = CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                w!("LiteBrowserPopupClass"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                34,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SetLayeredWindowAttributes(g, COLORREF(0), 236, LWA_ALPHA);
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                g,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                &corner_pref as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            g
+        };
+
         // Zero-RAM native floating Command Palette (Ctrl+K / Ctrl+Shift+P)
         let palette_popup = unsafe {
             CreateWindowExW(
@@ -637,6 +684,7 @@ impl BrowserApp {
             omnibox,
             find_edit,
             suggest_popup,
+            drag_ghost,
             palette_popup,
             palette_edit,
             palette_list,
@@ -678,6 +726,7 @@ impl BrowserApp {
             last_menu_dismiss: None,
             vertical_tab_scroll: 0,
             dragging_sidebar: false,
+            tab_drag: None,
             show_vertical_tabs_banner: false,
             pending_download: None,
             pending_permission: None,
@@ -700,6 +749,7 @@ impl BrowserApp {
         let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
         unsafe {
             SetWindowLongPtrW(suggest_popup, GWLP_USERDATA, raw_ptr);
+            SetWindowLongPtrW(drag_ghost, GWLP_USERDATA, raw_ptr);
             SetWindowLongPtrW(palette_popup, GWLP_USERDATA, raw_ptr);
         }
 
@@ -1711,8 +1761,17 @@ impl BrowserApp {
     }
 
     fn restore_lazy_session_or_home(&mut self) {
-        // Check if Windows launched us with a URL/file argument (default browser click!)
-        let cli_url: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let is_detached = args.iter().any(|a| a == "--detach");
+        let is_private_cli = args.iter().any(|a| a == "--private");
+        // Check if Windows launched us with a URL/file argument (default browser click or detached tab!)
+        let cli_url: Option<String> = args.iter().find(|a| !a.starts_with('-')).cloned();
+
+        if is_detached {
+            let target = cli_url.map(|u| self.config.borrow().resolve_omnibox_input(&u));
+            self.open_new_tab(target, is_private_cli);
+            return;
+        }
 
         let (should_restore, saved_tabs, saved_active) = {
             let cfg = self.config.borrow();
@@ -3947,7 +4006,21 @@ impl BrowserApp {
             }
         }
         match target {
-            HitTarget::Tab(i) => self.switch_to_tab(i),
+            HitTarget::Tab(i) => {
+                self.switch_to_tab(i);
+                if i < self.tabs.len() {
+                    self.tab_drag = Some(TabDragState {
+                        index: i,
+                        start_client: POINT { x, y },
+                        active: false,
+                        detached: false,
+                        target_window: None,
+                    });
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
+            }
             HitTarget::TabClose(i) => self.close_tab(i),
             HitTarget::TabAudio(i) => self.toggle_mute_tab(i),
             HitTarget::NewTab => self.open_new_tab(None, true),
@@ -4112,6 +4185,249 @@ impl BrowserApp {
                 self.repaint();
             }
             HitTarget::None => {}
+        }
+    }
+
+    fn update_tab_drag(&mut self, x: i32, y: i32) {
+        let Some(mut drag) = self.tab_drag else {
+            return;
+        };
+        if drag.index >= self.tabs.len() {
+            self.cancel_tab_drag();
+            return;
+        }
+        if !drag.active {
+            let thresh = self.scale(6);
+            if (x - drag.start_client.x).abs() < thresh && (y - drag.start_client.y).abs() < thresh
+            {
+                return;
+            }
+            drag.active = true;
+        }
+
+        let mut cr = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut cr);
+        }
+        let w = cr.right - cr.left;
+        let h = cr.bottom - cr.top;
+        let vertical = self.config.borrow().vertical_tabs;
+
+        let in_strip = if vertical {
+            let sb_w = self.sidebar_width();
+            x >= -self.scale(28)
+                && x <= sb_w + self.scale(36)
+                && y >= self.tab_bar_height() - self.scale(12)
+                && y <= h + self.scale(24)
+        } else {
+            y >= -self.scale(28)
+                && y <= self.tab_bar_height() + self.scale(34)
+                && x >= -self.scale(24)
+                && x <= w + self.scale(24)
+        };
+
+        if in_strip {
+            drag.detached = false;
+            drag.target_window = None;
+            unsafe {
+                let _ = ShowWindow(self.drag_ghost, SW_HIDE);
+            }
+            // Live reorder inside the tab strip
+            let mut target_idx = None;
+            for br in &self.hit_rects {
+                if let HitTarget::Tab(idx) = br.target {
+                    let hit = if vertical {
+                        y >= br.rect.top && y <= br.rect.bottom
+                    } else {
+                        x >= br.rect.left && x <= br.rect.right
+                    };
+                    if hit {
+                        target_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(ti) = target_idx {
+                if ti != drag.index && ti < self.tabs.len() {
+                    let moved = self.tabs.remove(drag.index);
+                    self.tabs.insert(ti, moved);
+                    self.active_tab = ti;
+                    drag.index = ti;
+                    self.tab_drag = Some(drag);
+                    self.repaint();
+                    return;
+                }
+            }
+            self.tab_drag = Some(drag);
+        } else {
+            drag.detached = true;
+            let mut screen_pt = POINT { x, y };
+            unsafe {
+                let _ = ClientToScreen(self.hwnd, &mut screen_pt);
+            }
+            drag.target_window = find_other_browser_window_at(screen_pt, self.hwnd);
+            self.tab_drag = Some(drag);
+
+            let gw = self.scale(250);
+            let gh = self.scale(34);
+            unsafe {
+                let _ = MoveWindow(
+                    self.drag_ghost,
+                    screen_pt.x + self.scale(14),
+                    screen_pt.y + self.scale(14),
+                    gw,
+                    gh,
+                    true,
+                );
+                let _ = ShowWindow(self.drag_ghost, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(self.drag_ghost, None, false);
+            }
+        }
+    }
+
+    fn finish_tab_drag(&mut self, x: i32, y: i32) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = ShowWindow(self.drag_ghost, SW_HIDE);
+        }
+        if !drag.active || !drag.detached || drag.index >= self.tabs.len() {
+            self.repaint();
+            return;
+        }
+
+        let url = self.tabs[drag.index].url.clone();
+        let is_private = self.tabs[drag.index].is_private;
+
+        if let Some(target_hwnd) = drag.target_window {
+            // Merge dragged tab into the target LiteBrowser RS window via WM_COPYDATA
+            let payload = format!("{}|{}", if is_private { 1 } else { 0 }, url);
+            let bytes = payload.as_bytes();
+            let cds = COPYDATASTRUCT {
+                dwData: COPYDATA_MERGE_TAB,
+                cbData: bytes.len() as u32,
+                lpData: bytes.as_ptr() as *mut _,
+            };
+            let accepted = unsafe {
+                SendMessageW(
+                    target_hwnd,
+                    WM_COPYDATA,
+                    WPARAM(self.hwnd.0 as usize),
+                    LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                )
+                .0 != 0
+            };
+            if accepted {
+                self.close_tab(drag.index);
+            }
+        } else if self.tabs.len() > 1 {
+            // Tear off into a brand-new LiteBrowser RS window positioned right at the drop point
+            let mut screen_pt = POINT { x, y };
+            unsafe {
+                let _ = ClientToScreen(self.hwnd, &mut screen_pt);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--detach")
+                    .arg(format!("--window-x={}", (screen_pt.x - 140).max(0)))
+                    .arg(format!("--window-y={}", (screen_pt.y - 20).max(0)));
+                if is_private {
+                    cmd.arg("--private");
+                }
+                cmd.arg(&url);
+                if cmd.spawn().is_ok() {
+                    self.close_tab(drag.index);
+                }
+            }
+        }
+        self.repaint();
+    }
+
+    fn cancel_tab_drag(&mut self) {
+        if self.tab_drag.take().is_some() {
+            unsafe {
+                let _ = ShowWindow(self.drag_ghost, SW_HIDE);
+            }
+            self.repaint();
+        }
+    }
+
+    fn paint_drag_ghost(&self) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.drag_ghost, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(self.drag_ghost, &mut rc);
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            SetBkMode(mem_dc, TRANSPARENT);
+
+            let (border_col, icon, label) = if let Some(drag) = self.tab_drag {
+                let title = self
+                    .tabs
+                    .get(drag.index)
+                    .map(|t| t.display_title())
+                    .unwrap_or_else(|| "Tab".to_string());
+                if drag.target_window.is_some() {
+                    (COL_ACCENT_ADBLOCK, RI_ADD, format!("Merge: {}", title))
+                } else if self.tabs.len() > 1 {
+                    (COL_ACCENT_DARK, RI_MAXIMIZE, format!("New Window: {}", title))
+                } else {
+                    (COL_BORDER, RI_ARROW_RIGHT, "Drop on another window to merge".to_string())
+                }
+            } else {
+                (COL_BORDER, RI_ARROW_RIGHT, String::new())
+            };
+
+            fill_solid(mem_dc, rc, rgb(24, 25, 34));
+            draw_rounded_pill(
+                mem_dc,
+                RECT { left: 0, top: 0, right: w, bottom: h },
+                rgb(24, 25, 34),
+                border_col,
+                self.scale(8),
+            );
+
+            let icon_r = RECT {
+                left: self.scale(8),
+                top: 0,
+                right: self.scale(28),
+                bottom: h,
+            };
+            draw_text(
+                mem_dc,
+                icon,
+                icon_r,
+                self.font_icon_sm,
+                border_col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let txt_r = RECT {
+                left: self.scale(30),
+                top: 0,
+                right: w - self.scale(10),
+                bottom: h,
+            };
+            draw_text(
+                mem_dc,
+                &label,
+                txt_r,
+                self.font_small,
+                COL_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(mem_bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = EndPaint(self.drag_ghost, &ps);
         }
     }
 
@@ -5890,6 +6206,7 @@ impl Drop for BrowserApp {
         }
         unsafe {
             let _ = DestroyWindow(self.suggest_popup);
+            let _ = DestroyWindow(self.drag_ghost);
             let _ = DestroyWindow(self.palette_popup);
             let _ = DeleteObject(self.font_ui);
             let _ = DeleteObject(self.font_small);
@@ -5945,12 +6262,25 @@ fn main() {
         RegisterClassW(&popup_wc);
 
         let init_cfg = AppConfig::load();
+        let cli_args: Vec<String> = std::env::args().skip(1).collect();
+        let cli_win_x = cli_args
+            .iter()
+            .find_map(|a| a.strip_prefix("--window-x=")?.parse::<i32>().ok());
+        let cli_win_y = cli_args
+            .iter()
+            .find_map(|a| a.strip_prefix("--window-y=")?.parse::<i32>().ok());
+        let is_detached_launch = cli_args.iter().any(|a| a == "--detach");
+
         let win_w = init_cfg.window_w.max(640);
         let win_h = init_cfg.window_h.max(480);
-        let (win_x, win_y) = if init_cfg.window_x != i32::MIN && init_cfg.window_y != i32::MIN {
+        let (raw_x, raw_y) = match (cli_win_x, cli_win_y) {
+            (Some(cx), Some(cy)) => (cx, cy),
+            _ => (init_cfg.window_x, init_cfg.window_y),
+        };
+        let (win_x, win_y) = if raw_x != i32::MIN && raw_y != i32::MIN {
             let pt = POINT {
-                x: init_cfg.window_x + 40,
-                y: init_cfg.window_y + 40,
+                x: raw_x + 40,
+                y: raw_y + 40,
             };
             let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
@@ -5959,8 +6289,8 @@ fn main() {
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let work = mi.rcWork;
-                let cx = init_cfg.window_x.clamp(work.left, (work.right - 200).max(work.left));
-                let cy = init_cfg.window_y.clamp(work.top, (work.bottom - 120).max(work.top));
+                let cx = raw_x.clamp(work.left, (work.right - 200).max(work.left));
+                let cy = raw_y.clamp(work.top, (work.bottom - 120).max(work.top));
                 (cx, cy)
             } else {
                 (CW_USEDEFAULT, CW_USEDEFAULT)
@@ -6022,7 +6352,7 @@ fn main() {
 
         let _ = ShowWindow(
             hwnd,
-            if init_cfg.window_maximized {
+            if init_cfg.window_maximized && !is_detached_launch {
                 SW_MAXIMIZE
             } else {
                 SW_SHOW
@@ -6052,7 +6382,7 @@ unsafe extern "system" fn popup_wnd_proc(
     let app = &mut *ptr;
     match msg {
         WM_ERASEBKGND => {
-            if hwnd == app.suggest_popup {
+            if hwnd == app.suggest_popup || hwnd == app.drag_ghost {
                 return LRESULT(1);
             }
             let hdc = HDC(wparam.0 as _);
@@ -6063,6 +6393,10 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_PAINT if hwnd == app.suggest_popup => {
             app.paint_suggest_popup();
+            LRESULT(0)
+        }
+        WM_PAINT if hwnd == app.drag_ghost => {
+            app.paint_drag_ghost();
             LRESULT(0)
         }
         WM_MOUSEMOVE if hwnd == app.suggest_popup => {
@@ -6263,6 +6597,10 @@ unsafe extern "system" fn wnd_proc(
                 app.repaint();
                 return LRESULT(0);
             }
+            if app.tab_drag.is_some() {
+                app.update_tab_drag(x, y);
+                return LRESULT(0);
+            }
             let (hit, _) = app.hit_test(x, y);
             let near = app.find_near_tab();
             if hit != app.hover_target || near != app.near_tab_idx {
@@ -6284,11 +6622,42 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if app.dragging_sidebar {
                 app.dragging_sidebar = false;
                 let _ = ReleaseCapture();
                 app.config.borrow().save();
                 return LRESULT(0);
+            }
+            if app.tab_drag.is_some() {
+                app.finish_tab_drag(x, y);
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if app.tab_drag.is_some() {
+                app.cancel_tab_drag();
+            }
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+            if cds.dwData == COPYDATA_MERGE_TAB && !cds.lpData.is_null() && cds.cbData > 0 {
+                let slice =
+                    std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                if let Ok(payload) = std::str::from_utf8(slice) {
+                    if let Some((priv_flag, url)) = payload.split_once('|') {
+                        let is_priv = priv_flag == "1";
+                        app.open_new_tab(Some(url.to_string()), is_priv);
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        return LRESULT(1);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -6825,6 +7194,51 @@ Start-Process 'ms-settings:defaultapps'"#
     let _ = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
         .spawn();
+}
+
+struct FindBrowserWinCtx {
+    self_hwnd: HWND,
+    pt: POINT,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_browser_win_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut FindBrowserWinCtx);
+    if hwnd == ctx.self_hwnd || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_err() {
+        return BOOL(1);
+    }
+    if ctx.pt.x < rc.left || ctx.pt.x > rc.right || ctx.pt.y < rc.top || ctx.pt.y > rc.bottom {
+        return BOOL(1);
+    }
+    let mut cls_buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls_buf);
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+        if cls == "LiteBrowserRSWindowClass" {
+            ctx.found = Some(hwnd);
+            return BOOL(0); // Stop on topmost matching LiteBrowser RS window
+        }
+    }
+    BOOL(1)
+}
+
+fn find_other_browser_window_at(pt: POINT, self_hwnd: HWND) -> Option<HWND> {
+    let mut ctx = FindBrowserWinCtx {
+        self_hwnd,
+        pt,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_browser_win_proc),
+            LPARAM(&mut ctx as *mut FindBrowserWinCtx as isize),
+        );
+    }
+    ctx.found
 }
 
 fn clean_md_line(s: &str) -> String {
