@@ -4,7 +4,8 @@ use crate::dark_mode::{set_dark_mode_script, DARK_MODE_INIT_SCRIPT};
 use crate::favicon::decode_istream_to_hbitmap;
 use crate::importer::NetscapeCookie;
 use crate::pages::{
-    render_downloads_html, render_history_html, render_newtab_html, render_settings_html,
+    render_downloads_html, render_history_html, render_newtab_html, render_passwords_html,
+    render_settings_html,
 };
 use crate::vault::{
     build_autofill_script, PasswordVault, PASSWORD_CAPTURE_SCRIPT, READER_MODE_TOGGLE_SCRIPT,
@@ -234,6 +235,10 @@ pub fn navigate_or_internal(
             let _ = webview.NavigateToString(&h);
         } else if url == "lite://downloads" {
             let html = render_downloads_html(cfg);
+            let h = HSTRING::from(html);
+            let _ = webview.NavigateToString(&h);
+        } else if url == "lite://passwords" {
+            let html = render_passwords_html(vault);
             let h = HSTRING::from(html);
             let _ = webview.NavigateToString(&h);
         } else if !url.is_empty() {

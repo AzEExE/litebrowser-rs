@@ -2,7 +2,87 @@ use crate::config::{extract_domain, AppConfig, SavedPassword};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::core::{factory, HSTRING};
+use windows::Foundation::IAsyncOperation;
+use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, HWND, LPARAM, LocalFree, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub const VAULT_AUTH_VERIFIED: usize = 1;
+pub const VAULT_AUTH_UNAVAILABLE: usize = 2;
+pub const VAULT_AUTH_DENIED: usize = 0;
+
+/// Prompts Windows 11's native Windows Security (Windows Hello PIN / Fingerprint / Face /
+/// Windows Password) dialog on a short-lived background thread, anchored to `hwnd_raw`.
+/// Posts `notify_msg` with `VAULT_AUTH_*` in `WPARAM` when done.
+pub fn spawn_windows_hello_verify(hwnd_raw: isize, notify_msg: u32, reason: String) {
+    std::thread::spawn(move || {
+        let status = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let res = (|| -> windows::core::Result<UserConsentVerificationResult> {
+                let interop: IUserConsentVerifierInterop =
+                    factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+                let msg = HSTRING::from(reason);
+                let op: IAsyncOperation<UserConsentVerificationResult> =
+                    interop.RequestVerificationForWindowAsync(HWND(hwnd_raw as _), &msg)?;
+                op.get()
+            })();
+            CoUninitialize();
+
+            match res {
+                Ok(UserConsentVerificationResult::Verified) => VAULT_AUTH_VERIFIED,
+                Ok(UserConsentVerificationResult::DeviceNotPresent)
+                | Ok(UserConsentVerificationResult::NotConfiguredForUser) => {
+                    VAULT_AUTH_UNAVAILABLE
+                }
+                _ => VAULT_AUTH_DENIED,
+            }
+        };
+
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as _),
+                notify_msg,
+                WPARAM(status),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
+/// Copies UTF-16 text directly to the Windows clipboard from Rust (never exposing plaintext
+/// passwords to the WebView2 JavaScript DOM).
+pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
 
 #[repr(C)]
 struct DataBlob {

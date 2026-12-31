@@ -28,7 +28,10 @@ use crate::pip_group::{
 };
 use crate::suggest::{spawn_search_suggest, RemoteSuggestResult};
 use crate::tabs::{ClosedTab, Tab, TabState};
-use crate::vault::PasswordVault;
+use crate::vault::{
+    copy_text_to_clipboard, spawn_windows_hello_verify, PasswordVault, VAULT_AUTH_UNAVAILABLE,
+    VAULT_AUTH_VERIFIED,
+};
 use crate::webview::{
     apply_dark_mode_live, attach_download_tracking, create_tab_webview, import_netscape_cookies,
     init_webview_environment, navigate_or_internal, resume_webview, show_webview,
@@ -146,6 +149,7 @@ const WM_APP_PALETTE_NAV_LIST: u32 = WM_APP + 27;
 const WM_APP_RAM_UPDATED: u32 = WM_APP + 28;
 const WM_APP_SUGGESTIONS_READY: u32 = WM_APP + 29;
 const WM_APP_OMNIBOX_TAB: u32 = WM_APP + 30;
+const WM_APP_VAULT_AUTH_DONE: u32 = WM_APP + 31;
 
 const ID_OMNIBOX: u16 = 101;
 const ID_FIND_EDIT: u16 = 102;
@@ -176,6 +180,7 @@ const CMD_TOGGLE_ADBLOCK_SITE: u32 = 1025;
 const CMD_TOGGLE_AUTO_PIP: u32 = 1026;
 const CMD_HISTORY_TAB: u32 = 1027;
 const CMD_TOGGLE_VERTICAL_TABS: u32 = 1028;
+const CMD_PASSWORDS: u32 = 1029;
 const CMD_ZOOM_IN: u32 = 1010;
 const CMD_ZOOM_OUT: u32 = 1011;
 const CMD_ZOOM_RESET: u32 = 1012;
@@ -278,6 +283,12 @@ struct PendingPassword {
 }
 
 #[derive(Clone, Copy)]
+enum PendingVaultAction {
+    Reveal { tab_id: u64, index: usize },
+    Copy { tab_id: u64, index: usize },
+}
+
+#[derive(Clone, Copy)]
 struct ButtonRect {
     target: HitTarget,
     rect: RECT,
@@ -367,6 +378,8 @@ struct BrowserApp {
     pip_adopt_ticks: u8,
     download_unread_dot: bool,
     download_shake_start: Option<Instant>,
+    vault_unlocked_until: Option<Instant>,
+    pending_vault_action: Option<PendingVaultAction>,
     last_mouse_pos: POINT,
     near_tab_idx: Option<usize>,
 }
@@ -663,6 +676,8 @@ impl BrowserApp {
             pip_adopt_ticks: 0,
             download_unread_dot: false,
             download_shake_start: None,
+            vault_unlocked_until: None,
+            pending_vault_action: None,
             last_mouse_pos: POINT { x: -1000, y: -1000 },
             near_tab_idx: None,
         });
@@ -892,6 +907,7 @@ impl BrowserApp {
             ("Action: Toggle Reader Mode", CMD_READER_MODE),
             ("Action: Toggle Vertical Tabs", CMD_TOGGLE_VERTICAL_TABS),
             ("Action: Open History (Ctrl+H)", CMD_HISTORY_TAB),
+            ("Action: Open Passwords", CMD_PASSWORDS),
             ("Action: Open Settings / Import / Cookies", CMD_SETTINGS),
             ("Action: Update Adblock Filter Lists", CMD_UPDATE_ADBLOCK),
             ("Action: Open Downloads (Ctrl+J)", CMD_DOWNLOADS),
@@ -1448,6 +1464,153 @@ impl BrowserApp {
         self.open_new_tab(Some("lite://downloads".to_string()), false);
     }
 
+    fn open_passwords_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://passwords") {
+            self.switch_to_tab(idx);
+            self.refresh_internal_tab(idx);
+            return;
+        }
+        self.open_new_tab(Some("lite://passwords".to_string()), false);
+    }
+
+    fn is_vault_unlocked(&self) -> bool {
+        self.vault_unlocked_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    fn lock_vault(&mut self, show_toast: bool) {
+        self.vault_unlocked_until = None;
+        self.pending_vault_action = None;
+        for tab in &self.tabs {
+            if tab.url == "lite://passwords" {
+                if let Some(wv) = &tab.webview {
+                    unsafe {
+                        let _ = wv.ExecuteScript(
+                            w!("window.__liteLockPasswords && window.__liteLockPasswords();"),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        if show_toast {
+            self.set_toast("Vault locked");
+        }
+    }
+
+    fn request_vault_action(&mut self, action: PendingVaultAction) {
+        if self.is_vault_unlocked() {
+            self.execute_vault_action(action);
+            return;
+        }
+        if self.pending_vault_action.is_some() {
+            return;
+        }
+        self.pending_vault_action = Some(action);
+        let reason = match action {
+            PendingVaultAction::Reveal { .. } => {
+                "LiteBrowser RS is verifying your identity to reveal a saved password."
+            }
+            PendingVaultAction::Copy { .. } => {
+                "LiteBrowser RS is verifying your identity to copy a saved password."
+            }
+        };
+        spawn_windows_hello_verify(
+            self.hwnd.0 as isize,
+            WM_APP_VAULT_AUTH_DONE,
+            reason.to_string(),
+        );
+    }
+
+    fn execute_vault_action(&mut self, action: PendingVaultAction) {
+        match action {
+            PendingVaultAction::Reveal { tab_id, index } => {
+                let pass = self
+                    .vault
+                    .borrow()
+                    .entries
+                    .get(index)
+                    .map(|e| e.password.clone());
+                if let Some(pass) = pass {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id && t.url == "lite://passwords")
+                    {
+                        if let Some(wv) = &tab.webview {
+                            let pass_js = serde_json::to_string(&pass)
+                                .unwrap_or_else(|_| "\"\"".to_string());
+                            let script = HSTRING::from(format!(
+                                "window.__liteRevealPassword && window.__liteRevealPassword({}, {});",
+                                index, pass_js
+                            ));
+                            unsafe {
+                                let _ = wv.ExecuteScript(&script, None);
+                            }
+                        }
+                    }
+                }
+            }
+            PendingVaultAction::Copy { tab_id, index } => {
+                let pass = self
+                    .vault
+                    .borrow()
+                    .entries
+                    .get(index)
+                    .map(|e| e.password.clone());
+                if let Some(pass) = pass {
+                    if copy_text_to_clipboard(self.hwnd, &pass) {
+                        self.set_toast("Password copied");
+                        if let Some(tab) = self
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id && t.url == "lite://passwords")
+                        {
+                            if let Some(wv) = &tab.webview {
+                                let script = HSTRING::from(format!(
+                                    "window.__liteCopyDone && window.__liteCopyDone({});",
+                                    index
+                                ));
+                                unsafe {
+                                    let _ = wv.ExecuteScript(&script, None);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_vault_auth_done(&mut self, status: usize) {
+        let pending = self.pending_vault_action.take();
+        if status == VAULT_AUTH_VERIFIED {
+            self.vault_unlocked_until = Some(Instant::now() + Duration::from_secs(120));
+            if let Some(act) = pending {
+                self.execute_vault_action(act);
+            }
+        } else {
+            for tab in &self.tabs {
+                if tab.url == "lite://passwords" {
+                    if let Some(wv) = &tab.webview {
+                        unsafe {
+                            let _ = wv.ExecuteScript(
+                                w!("window.__liteResetRevealButtons && window.__liteResetRevealButtons();"),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            if status == VAULT_AUTH_UNAVAILABLE {
+                self.set_toast("Set a Windows Hello PIN in Windows Settings to view passwords");
+            } else {
+                self.set_toast("Verification canceled");
+            }
+        }
+    }
+
     fn refresh_internal_tab(&self, idx: usize) {
         if let Some(tab) = self.tabs.get(idx) {
             if tab.url.starts_with("lite://") {
@@ -1523,6 +1686,14 @@ impl BrowserApp {
 
         let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
         let prev_idx = self.active_tab;
+        if self
+            .tabs
+            .get(prev_idx)
+            .map(|t| t.url == "lite://passwords")
+            .unwrap_or(false)
+        {
+            self.lock_vault(false);
+        }
         let mut pip_triggered = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i == prev_idx {
@@ -1558,6 +1729,8 @@ impl BrowserApp {
             tab.title = "History".to_string();
         } else if target_url == "lite://downloads" {
             tab.title = "Downloads".to_string();
+        } else if target_url == "lite://passwords" {
+            tab.title = "Passwords".to_string();
         } else if target_url == "lite://newtab" {
             tab.title = if is_private {
                 "Private Tab".to_string()
@@ -1626,6 +1799,15 @@ impl BrowserApp {
         }
         self.hide_popups();
         let prev_idx = self.active_tab;
+        if prev_idx != index
+            && self
+                .tabs
+                .get(prev_idx)
+                .map(|t| t.url == "lite://passwords")
+                .unwrap_or(false)
+        {
+            self.lock_vault(false);
+        }
         let auto_pip = self.config.borrow().auto_pip_on_tab_switch;
         let new_tab_id = self.tabs[index].id;
         self.active_tab_id.set(new_tab_id);
@@ -1900,6 +2082,9 @@ impl BrowserApp {
                 tab.set_favicon(None);
             } else if url == "lite://downloads" {
                 tab.title = "Downloads".to_string();
+                tab.set_favicon(None);
+            } else if url == "lite://passwords" {
+                tab.title = "Passwords".to_string();
                 tab.set_favicon(None);
             } else if url == "lite://newtab" {
                 tab.title = "New Tab".to_string();
@@ -2481,6 +2666,28 @@ impl BrowserApp {
                     }
                 }
             }
+            "open_passwords_tab" => {
+                self.open_passwords_tab();
+            }
+            "reveal_password" => {
+                if let Some(idx_pw) = val.get("index").and_then(|v| v.as_u64()) {
+                    self.request_vault_action(PendingVaultAction::Reveal {
+                        tab_id,
+                        index: idx_pw as usize,
+                    });
+                }
+            }
+            "copy_password" => {
+                if let Some(idx_pw) = val.get("index").and_then(|v| v.as_u64()) {
+                    self.request_vault_action(PendingVaultAction::Copy {
+                        tab_id,
+                        index: idx_pw as usize,
+                    });
+                }
+            }
+            "lock_vault" => {
+                self.lock_vault(true);
+            }
             "add_password" => {
                 let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let username = val
@@ -2498,15 +2705,19 @@ impl BrowserApp {
                     .borrow_mut()
                     .add_or_update(name, url, username, password);
                 self.set_toast("Saved to DPAPI vault");
-                if let Some(idx) = tab_idx {
-                    self.refresh_internal_tab(idx);
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].url == "lite://passwords" || self.tabs[i].url == "lite://settings" {
+                        self.refresh_internal_tab(i);
+                    }
                 }
             }
             "delete_password" => {
                 if let Some(idx_del) = val.get("index").and_then(|v| v.as_u64()) {
                     self.vault.borrow_mut().delete(idx_del as usize);
-                    if let Some(idx) = tab_idx {
-                        self.refresh_internal_tab(idx);
+                    for i in 0..self.tabs.len() {
+                        if self.tabs[i].url == "lite://passwords" || self.tabs[i].url == "lite://settings" {
+                            self.refresh_internal_tab(i);
+                        }
                     }
                 }
             }
@@ -3039,6 +3250,7 @@ impl BrowserApp {
             CMD_READER_MODE => self.toggle_reader_active(),
             CMD_TOGGLE_BOOKMARKS => self.handle_shortcut(SHORTCUT_TOGGLE_BOOKMARKS),
             CMD_DOWNLOADS => self.open_downloads_tab(),
+            CMD_PASSWORDS => self.open_passwords_tab(),
             CMD_SLEEP_BG => self.sleep_all_background_tabs(false),
             CMD_DISCARD_BG => self.sleep_all_background_tabs(true),
             CMD_LOW_RAM_MODE => {
@@ -3300,6 +3512,7 @@ impl BrowserApp {
             DarkMenuEntry::item(CMD_HISTORY_TAB, RI_REFRESH, "History", "Ctrl+H"),
             DarkMenuEntry::submenu(RI_REFRESH, "Recent History", hist_entries),
             DarkMenuEntry::item(CMD_DOWNLOADS, RI_ARROW_DOWN, "Downloads", "Ctrl+J"),
+            DarkMenuEntry::item(CMD_PASSWORDS, RI_LOCK, "Passwords", ""),
             DarkMenuEntry::Separator,
             DarkMenuEntry::check_item(
                 CMD_TOGGLE_AUTO_PIP,
@@ -4030,6 +4243,8 @@ impl BrowserApp {
                             (RI_PRIVATE, rgb(186, 152, 255))
                         } else if tab.url == "lite://downloads" {
                             (RI_ARROW_DOWN, rgb(110, 198, 160))
+                        } else if tab.url == "lite://passwords" {
+                            (RI_LOCK, rgb(164, 146, 255))
                         } else if tab.url == "lite://history" {
                             (RI_REFRESH, rgb(146, 164, 232))
                         } else if tab.url == "lite://settings" {
@@ -5042,6 +5257,8 @@ impl BrowserApp {
                                 (RI_PRIVATE, rgb(186, 152, 255))
                             } else if tab.url == "lite://downloads" {
                                 (RI_ARROW_DOWN, rgb(110, 198, 160))
+                            } else if tab.url == "lite://passwords" {
+                                (RI_LOCK, rgb(164, 146, 255))
                             } else if tab.url == "lite://history" {
                                 (RI_REFRESH, rgb(146, 164, 232))
                             } else if tab.url == "lite://settings" {
@@ -5815,6 +6032,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_SUGGESTIONS_READY => {
             app.merge_remote_suggestions(wparam.0 as u64);
+            LRESULT(0)
+        }
+        WM_APP_VAULT_AUTH_DONE => {
+            app.on_vault_auth_done(wparam.0);
             LRESULT(0)
         }
         WM_APP_OMNIBOX_ESC => {

@@ -372,23 +372,6 @@ pub fn render_settings_html(
     }
 
     let pw_count = vault.entries.len();
-    let mut pw_rows = String::new();
-    for (i, p) in vault.entries.iter().take(60).enumerate() {
-        let name = escape_html(&p.name);
-        let user = escape_html(&p.username);
-        let pass_js = serde_json::to_string(&p.password).unwrap_or_else(|_| "\"\"".to_string());
-        let user_js = serde_json::to_string(&p.username).unwrap_or_else(|_| "\"\"".to_string());
-        pw_rows.push_str(&format!(
-            r#"<div class="pw-row">
-                <div class="pw-info"><strong>{name}</strong><span>{user}</span></div>
-                <div class="pw-actions">
-                  <button onclick='copyText({user_js})'>Copy User</button>
-                  <button onclick='copyText({pass_js})'>Copy Pass</button>
-                  <button class="danger" onclick="post({{ type: 'delete_password', index: {i} }})">&times;</button>
-                </div>
-              </div>"#
-        ));
-    }
 
     format!(
         r##"<!DOCTYPE html>
@@ -669,14 +652,19 @@ pub fn render_settings_html(
         </div>
       </div>
       <div>
-        <div class="desc" style="margin-bottom:8px">Encrypted Password Vault ({pw_count} stored in Windows DPAPI <code>vault.bin</code> — auto-fills logins):</div>
-        <div class="inline-form" style="margin-bottom:10px">
+        <div class="row" style="margin-bottom:10px">
+          <div>
+            <label>Encrypted Password Vault ({pw_count} saved)</label>
+            <div class="desc">Stored in Windows DPAPI <code>vault.bin</code> — auto-fills logins on HTTPS sites</div>
+          </div>
+          <button class="primary" onclick="post({{ type: 'open_passwords_tab' }})">Open Passwords Tab</button>
+        </div>
+        <div class="inline-form">
           <input id="pwUrl" type="text" placeholder="Site URL (https://...)" />
           <input id="pwUser" type="text" placeholder="Username / Email" />
-          <input id="pwPass" type="text" placeholder="Password" />
+          <input id="pwPass" type="password" placeholder="Password" />
           <button class="primary" onclick="addPassword()">Save</button>
         </div>
-        <div class="pw-list">{pw_rows}</div>
       </div>
     </div>
 
@@ -957,6 +945,308 @@ fn format_bytes(b: u64) -> String {
     } else {
         format!("{} B", b)
     }
+}
+
+pub fn render_passwords_html(vault: &PasswordVault) -> String {
+    let total = vault.entries.len();
+    let mut rows = String::new();
+
+    for (i, p) in vault.entries.iter().enumerate() {
+        let title = escape_html(if p.name.is_empty() {
+            &p.url
+        } else {
+            &p.name
+        });
+        let url_esc = escape_html(&p.url);
+        let user_esc = escape_html(if p.username.is_empty() {
+            "(no username)"
+        } else {
+            &p.username
+        });
+        let user_js = serde_json::to_string(&p.username).unwrap_or_else(|_| "\"\"".to_string());
+        let search_blob = escape_html(&format!(
+            "{} {} {}",
+            p.name.to_lowercase(),
+            p.url.to_lowercase(),
+            p.username.to_lowercase()
+        ));
+
+        // SECURITY: Plaintext passwords are NEVER embedded in the HTML/DOM.
+        // Revealing or copying requires native Windows Hello / OS verification in Rust.
+        rows.push_str(&format!(
+            r#"<div class="item" data-search="{search_blob}">
+                <div class="meta">
+                    <div class="top-row">
+                        <span class="title">{title}</span>
+                        <span class="user">{user_esc}</span>
+                    </div>
+                    <div class="sub">{url_esc}</div>
+                    <div class="secret" id="pw-sec-{i}" data-shown="0">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div>
+                </div>
+                <div class="actions">
+                    <button class="act" id="pw-rev-{i}" onclick="requestReveal({i})">Show</button>
+                    <button class="act" onclick='copyUserBtn({user_js}, this)'>Copy User</button>
+                    <button class="act primary-act" id="pw-cp-{i}" onclick="post({{ type: 'copy_password', index: {i} }})">Copy Pass</button>
+                    <button class="del" title="Delete password" onclick="post({{ type: 'delete_password', index: {i} }})">&times;</button>
+                </div>
+            </div>"#
+        ));
+    }
+
+    if rows.is_empty() {
+        rows.push_str(
+            r#"<div class="empty">No saved passwords yet. Add one above or import a CSV in Settings.</div>"#,
+        );
+    }
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Passwords</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background: #101016;
+    color: #ececf4;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    padding: 36px 24px 64px;
+    display: flex;
+    justify-content: center;
+  }}
+  .wrap {{ width: 100%; max-width: 820px; display: flex; flex-direction: column; gap: 16px; }}
+  .head {{ display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+  h1 {{ font-size: 22px; font-weight: 600; }}
+  .count {{ font-size: 13px; color: #8c8fa6; }}
+  .subhead {{ font-size: 12px; color: #7e8199; }}
+  .toolbar {{ display: flex; gap: 10px; }}
+  .toolbar input {{
+    flex: 1;
+    background: #171821;
+    color: #ececf4;
+    border: 1px solid #2b2d3e;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 14px;
+    outline: none;
+  }}
+  .toolbar input:focus {{ border-color: #684ee0; }}
+  .add-card {{
+    background: #171821;
+    border: 1px solid #262836;
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }}
+  .add-card input {{
+    flex: 1;
+    min-width: 150px;
+    background: #101016;
+    color: #ececf4;
+    border: 1px solid #2b2d3e;
+    border-radius: 8px;
+    padding: 8px 11px;
+    font-size: 13px;
+    outline: none;
+  }}
+  .add-card input:focus {{ border-color: #684ee0; }}
+  .btn-primary {{
+    background: #684ee0;
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }}
+  .btn-primary:hover {{ background: #7960ee; }}
+  .list {{ display: flex; flex-direction: column; gap: 8px; }}
+  .item {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    background: #171821;
+    border: 1px solid #262836;
+    border-radius: 10px;
+    padding: 12px 14px;
+  }}
+  .item:hover {{ border-color: #3a3d54; background: #1c1d28; }}
+  .meta {{ min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }}
+  .top-row {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .title {{ font-size: 14px; font-weight: 600; color: #ececf4; }}
+  .user {{ font-size: 13px; color: #a8abcf; }}
+  .sub {{ font-size: 12px; color: #7e8199; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .secret {{
+    margin-top: 2px;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 12px;
+    color: #9ba0be;
+    letter-spacing: 0.04em;
+    word-break: break-all;
+  }}
+  .actions {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
+  .act {{
+    background: #232534;
+    color: #ececf4;
+    border: 1px solid #34374c;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }}
+  .act:hover {{ background: #2d3044; }}
+  .primary-act {{ background: #27224a; border-color: #4b3ea0; color: #d9d3ff; }}
+  .primary-act:hover {{ background: #362f68; }}
+  .del {{
+    background: transparent;
+    color: #7e8199;
+    border: none;
+    font-size: 18px;
+    line-height: 1;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }}
+  .del:hover {{ background: #3c1e26; color: #ff8e99; }}
+  .empty {{
+    text-align: center;
+    padding: 42px 16px;
+    color: #7e8199;
+    background: #171821;
+    border: 1px solid #262836;
+    border-radius: 10px;
+    font-size: 14px;
+  }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div>
+      <div class="head">
+        <h1>Passwords</h1>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span class="count" id="matchCount">{total} saved in Windows DPAPI vault</span>
+          <button class="act" onclick="post({{ type: 'lock_vault' }})">Lock Vault</button>
+        </div>
+      </div>
+      <div class="subhead">Encrypted locally in <code>vault.bin</code> &mdash; Windows Hello / PIN verification required to view or copy passwords.</div>
+    </div>
+
+    <div class="toolbar">
+      <input id="q" type="text" placeholder="Search saved passwords by website, URL, or username..." oninput="filterList()" autofocus />
+    </div>
+
+    <div class="add-card">
+      <input id="pwUrl" type="text" placeholder="Site URL (https://...)" />
+      <input id="pwUser" type="text" placeholder="Username / Email" />
+      <input id="pwPass" type="password" placeholder="Password" onkeydown="if(event.key==='Enter') addPassword()" />
+      <button class="btn-primary" onclick="addPassword()">Save Password</button>
+    </div>
+
+    <div class="list" id="pwList">{rows}</div>
+  </div>
+
+<script>
+  function post(obj) {{
+    if (window.chrome && window.chrome.webview) {{
+      window.chrome.webview.postMessage(JSON.stringify(obj));
+    }}
+  }}
+  function addPassword() {{
+    const url = document.getElementById('pwUrl').value.trim();
+    const username = document.getElementById('pwUser').value.trim();
+    const password = document.getElementById('pwPass').value;
+    if (url && password) {{
+      post({{ type: 'add_password', url, username, password }});
+    }}
+  }}
+  const revealTimers = {{}};
+  function requestReveal(idx) {{
+    const el = document.getElementById('pw-sec-' + idx);
+    const btn = document.getElementById('pw-rev-' + idx);
+    if (!el) return;
+    if (el.dataset.shown === '1') {{
+      hideOne(idx);
+      return;
+    }}
+    if (btn) btn.textContent = 'Verify...';
+    post({{ type: 'reveal_password', index: idx }});
+  }}
+  function hideOne(idx) {{
+    const el = document.getElementById('pw-sec-' + idx);
+    const btn = document.getElementById('pw-rev-' + idx);
+    if (el) {{
+      el.innerHTML = '&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;';
+      el.dataset.shown = '0';
+    }}
+    if (btn) btn.textContent = 'Show';
+    if (revealTimers[idx]) {{
+      clearTimeout(revealTimers[idx]);
+      delete revealTimers[idx];
+    }}
+  }}
+  window.__liteRevealPassword = function(idx, pass) {{
+    const el = document.getElementById('pw-sec-' + idx);
+    const btn = document.getElementById('pw-rev-' + idx);
+    if (!el) return;
+    el.textContent = pass;
+    el.dataset.shown = '1';
+    if (btn) btn.textContent = 'Hide';
+    if (revealTimers[idx]) clearTimeout(revealTimers[idx]);
+    revealTimers[idx] = setTimeout(() => hideOne(idx), 30000);
+  }};
+  window.__liteResetRevealButtons = function() {{
+    document.querySelectorAll('[id^="pw-rev-"]').forEach(btn => {{
+      const idx = btn.id.replace('pw-rev-', '');
+      const el = document.getElementById('pw-sec-' + idx);
+      btn.textContent = (el && el.dataset.shown === '1') ? 'Hide' : 'Show';
+    }});
+  }};
+  window.__liteLockPasswords = function() {{
+    document.querySelectorAll('[id^="pw-sec-"]').forEach(el => {{
+      const idx = el.id.replace('pw-sec-', '');
+      hideOne(idx);
+    }});
+  }};
+  window.__liteCopyDone = function(idx) {{
+    const btn = document.getElementById('pw-cp-' + idx);
+    if (!btn) return;
+    btn.textContent = 'Copied!';
+    setTimeout(() => {{ btn.textContent = 'Copy Pass'; }}, 1100);
+  }};
+  function copyUserBtn(text, btn) {{
+    if (navigator.clipboard) {{
+      navigator.clipboard.writeText(text);
+      const prev = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => {{ btn.textContent = prev; }}, 1100);
+    }}
+  }}
+  function filterList() {{
+    const q = document.getElementById('q').value.trim().toLowerCase();
+    const items = document.querySelectorAll('#pwList .item');
+    let shown = 0;
+    items.forEach(el => {{
+      const hit = !q || (el.dataset.search || '').includes(q);
+      el.style.display = hit ? 'flex' : 'none';
+      if (hit) shown++;
+    }});
+    const total = items.length;
+    document.getElementById('matchCount').textContent = q
+      ? ('Showing ' + shown + ' of ' + total + ' saved')
+      : (total + ' saved in Windows DPAPI vault');
+  }}
+</script>
+</body>
+</html>"##
+    )
 }
 
 pub fn render_downloads_html(cfg: &AppConfig) -> String {
