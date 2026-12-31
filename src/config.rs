@@ -143,6 +143,8 @@ pub struct AppConfig {
     pub strip_tracking_params: bool,
     #[serde(default = "default_true")]
     pub auto_pip_on_tab_switch: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub vertical_tabs: bool,
     #[serde(default = "default_sidebar_w")]
@@ -269,6 +271,7 @@ impl Default for AppConfig {
             malware_protection: true,
             strip_tracking_params: true,
             auto_pip_on_tab_switch: true,
+            auto_check_updates: true,
             vertical_tabs: false,
             vertical_sidebar_width: default_sidebar_w(),
             suppress_vertical_tabs_suggestion: false,

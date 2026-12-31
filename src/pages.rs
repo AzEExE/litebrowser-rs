@@ -355,6 +355,8 @@ pub fn render_settings_html(
     let https_checked = if cfg.https_only_mode { "checked" } else { "" };
     let mal_checked = if cfg.malware_protection { "checked" } else { "" };
     let strip_checked = if cfg.strip_tracking_params { "checked" } else { "" };
+    let upd_checked = if cfg.auto_check_updates { "checked" } else { "" };
+    let app_ver = env!("CARGO_PKG_VERSION");
     let perm_count = cfg.site_permissions.len();
 
     let detected = detect_installed_browsers();
@@ -523,6 +525,16 @@ pub fn render_settings_html(
           <div class="desc">Registers LiteBrowser RS in Windows Settings &rarr; Default Apps</div>
         </div>
         <button class="primary" onclick="post({{ type: 'register_default_browser' }})">Set as Default Browser</button>
+      </div>
+      <div class="row">
+        <div>
+          <label>Automatic Updates (Current: v{app_ver})</label>
+          <div class="desc">Checks GitHub Releases silently on startup and prompts before updating</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px">
+          <button onclick="post({{ type: 'check_for_updates' }})">Check Now</button>
+          <input type="checkbox" {upd_checked} onchange="post({{ type: 'set_auto_updates', enabled: this.checked }})" />
+        </div>
       </div>
     </div>
 

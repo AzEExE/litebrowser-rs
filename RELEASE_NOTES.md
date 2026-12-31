@@ -1,7 +1,7 @@
-## What's New in v0.1.4
+## What's New in v0.1.5
 
-### Searchable Passwords Tab & Windows Hello Protection
-- **Dedicated Passwords Tab (`lite://passwords`):** Search across **all** saved logins in your Windows DPAPI-encrypted `vault.bin` by website name, URL, or username with no 60-item limit. Includes an inline form to manually add new passwords and is accessible from the Hamburger Menu, Command Palette (`Ctrl+K`), or Settings.
-- **Native Windows Hello / Windows Security Verification:** Revealing (**Show**) or copying (**Copy Pass**) any saved password now requires native Windows 11 OS authentication (Windows Hello PIN, Fingerprint, Face, or Windows Password) via `IUserConsentVerifierInterop` — matching Chrome and Edge.
-- **Zero Plaintext Passwords in the DOM:** Plaintext passwords are never embedded into the `lite://passwords` HTML/JS. **Copy Pass** writes directly to the Windows clipboard from Rust, revealed passwords auto-hide after 30 seconds, and the vault stays unlocked for 2 minutes before auto-locking (or locks immediately when clicking **Lock Vault** or switching away from the Passwords tab).
-- **Cleaner Settings Vault Section:** Replaced the truncated password list in `lite://settings` with an **Open Passwords Tab** button (showing the live saved count) alongside the quick manual-add form.
+### Built-in Zero-RAM Auto-Updater
+- **Automatic Update Checks:** Silently checks GitHub Releases 4.5 seconds after startup (zero startup slowdown, zero new dependencies, ~0 MB extra RAM) using semantic version comparison, plus a manual **Check Now** button and **Automatic Updates** toggle in `lite://settings`.
+- **Silent Dark In-Browser Update Banner:** Displays `Update: from vX to vY` with a live headline preview of what changed, along with **What's New**, **Update & Restart**, and **Later** buttons matching the browser's native dark UI.
+- **Scrollable "What's New" Changelog Popup:** Clicking **What's New** opens a dark native popup showing the version transition (`from vX to vY`), the full release changelog pulled directly from GitHub Releases, and a one-click **Update & Restart** button.
+- **Safe Atomic Self-Update & Relaunch:** Streams the new binary with live download progress in the banner, validates the Windows PE header (`MZ` + size check), atomically swaps the running executable with automatic rollback on failure, preserves open tabs & window state, and relaunches directly into the new version.

@@ -11,6 +11,7 @@ mod pages;
 mod pip_group;
 mod suggest;
 mod tabs;
+mod updater;
 mod vault;
 mod webview;
 
@@ -28,6 +29,10 @@ use crate::pip_group::{
 };
 use crate::suggest::{spawn_search_suggest, RemoteSuggestResult};
 use crate::tabs::{ClosedTab, Tab, TabState};
+use crate::updater::{
+    cleanup_old_update_binary, spawn_update_check, spawn_update_download_and_apply, UpdateInfo,
+    UpdateState, CURRENT_VERSION,
+};
 use crate::vault::{
     copy_text_to_clipboard, spawn_windows_hello_verify, PasswordVault, VAULT_AUTH_UNAVAILABLE,
     VAULT_AUTH_VERIFIED,
@@ -150,6 +155,7 @@ const WM_APP_RAM_UPDATED: u32 = WM_APP + 28;
 const WM_APP_SUGGESTIONS_READY: u32 = WM_APP + 29;
 const WM_APP_OMNIBOX_TAB: u32 = WM_APP + 30;
 const WM_APP_VAULT_AUTH_DONE: u32 = WM_APP + 31;
+const WM_APP_UPDATE_STATE: u32 = WM_APP + 32;
 
 const ID_OMNIBOX: u16 = 101;
 const ID_FIND_EDIT: u16 = 102;
@@ -254,6 +260,9 @@ enum HitTarget {
     BannerDenyPermission,
     BannerSavePassword,
     BannerDismissPassword,
+    BannerApplyUpdate,
+    BannerUpdateNotes,
+    BannerDismissUpdate,
 }
 
 struct PendingDownload {
@@ -372,6 +381,9 @@ struct BrowserApp {
     pending_download: Option<PendingDownload>,
     pending_permission: Option<PendingPermission>,
     pending_password: Option<PendingPassword>,
+    update_shared: Arc<Mutex<UpdateState>>,
+    update_available: Option<UpdateInfo>,
+    update_downloading: Option<(String, u8)>,
     icon_big_raw: isize,
     icon_small_raw: isize,
     adopted_pip_hwnds: std::collections::HashSet<isize>,
@@ -670,6 +682,9 @@ impl BrowserApp {
             pending_download: None,
             pending_permission: None,
             pending_password: None,
+            update_shared: Arc::new(Mutex::new(UpdateState::Idle)),
+            update_available: None,
+            update_downloading: None,
             icon_big_raw,
             icon_small_raw,
             adopted_pip_hwnds: std::collections::HashSet::new(),
@@ -690,6 +705,15 @@ impl BrowserApp {
 
         if !AdblockService::has_downloaded_lists() {
             app.update_adblock_lists();
+        }
+        if app.config.borrow().auto_check_updates {
+            spawn_update_check(
+                hwnd.0 as isize,
+                WM_APP_UPDATE_STATE,
+                Arc::clone(&app.update_shared),
+                4500,
+                false,
+            );
         }
 
         app
@@ -727,11 +751,70 @@ impl BrowserApp {
         if self.pending_download.is_some()
             || self.pending_permission.is_some()
             || self.pending_password.is_some()
+            || self.update_downloading.is_some()
+            || self.update_available.is_some()
             || (self.show_vertical_tabs_banner && !self.config.borrow().vertical_tabs)
         {
             self.scale(34)
         } else {
             0
+        }
+    }
+
+    fn on_update_state_changed(&mut self) {
+        let state = self
+            .update_shared
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        match state {
+            UpdateState::Available(info) => {
+                self.update_available = Some(info);
+                self.update_downloading = None;
+                self.update_layout();
+                self.repaint();
+            }
+            UpdateState::Downloading { version, percent } => {
+                self.update_downloading = Some((version, percent));
+                self.update_layout();
+                self.repaint();
+            }
+            UpdateState::ReadyToRestart => {
+                self.update_downloading = None;
+                self.update_available = None;
+                self.save_window_state();
+                // Persist current tabs before restarting into the updated binary
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.adblock_total_blocked = self.adblock.borrow().total_blocked();
+                    cfg.session_tabs = self
+                        .tabs
+                        .iter()
+                        .filter(|t| !t.is_private && !t.url.is_empty())
+                        .map(|t| SessionTab {
+                            url: t.url.clone(),
+                            title: t.title.clone(),
+                        })
+                        .collect();
+                    cfg.session_active_tab = self.active_tab;
+                    cfg.save();
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            UpdateState::UpToDate => {
+                self.set_toast(format!("Up to date (v{})", CURRENT_VERSION));
+            }
+            UpdateState::Error(msg) => {
+                self.update_downloading = None;
+                self.update_layout();
+                self.set_toast(msg);
+            }
+            UpdateState::Idle => {}
         }
     }
 
@@ -2669,6 +2752,23 @@ impl BrowserApp {
             "open_passwords_tab" => {
                 self.open_passwords_tab();
             }
+            "set_auto_updates" => {
+                if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    let mut cfg = self.config.borrow_mut();
+                    cfg.auto_check_updates = en;
+                    cfg.save();
+                }
+            }
+            "check_for_updates" => {
+                self.set_toast("Checking for updates...");
+                spawn_update_check(
+                    self.hwnd.0 as isize,
+                    WM_APP_UPDATE_STATE,
+                    Arc::clone(&self.update_shared),
+                    0,
+                    true,
+                );
+            }
             "reveal_password" => {
                 if let Some(idx_pw) = val.get("index").and_then(|v| v.as_u64()) {
                     self.request_vault_action(PendingVaultAction::Reveal {
@@ -3582,6 +3682,82 @@ impl BrowserApp {
         }
     }
 
+    fn show_update_notes_popup(&mut self, anchor: RECT) {
+        let Some(upd) = self.update_available.clone() else {
+            return;
+        };
+        const CMD_UPD_APPLY: u32 = 9001;
+        const CMD_UPD_LATER: u32 = 9002;
+
+        let mut entries: Vec<DarkMenuEntry> = Vec::new();
+        entries.push(DarkMenuEntry::item(
+            0,
+            RI_REFRESH,
+            format!("Update: from v{} to {}", CURRENT_VERSION, upd.version),
+            "",
+        ));
+        entries.push(DarkMenuEntry::Separator);
+
+        let lines = format_release_notes_lines(&upd.notes, 54);
+        if lines.is_empty() {
+            entries.push(DarkMenuEntry::item(
+                0,
+                "",
+                "Bug fixes, performance & security improvements.",
+                "",
+            ));
+        } else {
+            for (icon, line) in lines {
+                entries.push(DarkMenuEntry::item(0, icon, line, ""));
+            }
+        }
+
+        entries.push(DarkMenuEntry::Separator);
+        entries.push(DarkMenuEntry::item(
+            CMD_UPD_APPLY,
+            RI_ARROW_DOWN,
+            format!("Update & Restart (v{} -> {})", CURRENT_VERSION, upd.version),
+            "",
+        ));
+        entries.push(DarkMenuEntry::item(CMD_UPD_LATER, RI_CLOSE, "Later", ""));
+
+        let mut pt = POINT {
+            x: anchor.right,
+            y: anchor.bottom + self.scale(4),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let cmd = show_dark_menu(
+            self.hwnd,
+            pt.x,
+            pt.y,
+            true,
+            420,
+            self.dpi,
+            self.font_ui,
+            self.font_small,
+            self.font_icon_sm,
+            entries,
+        );
+        if cmd == CMD_UPD_APPLY {
+            if let Some(info) = self.update_available.take() {
+                self.update_downloading = Some((info.version.clone(), 0));
+                spawn_update_download_and_apply(
+                    self.hwnd.0 as isize,
+                    WM_APP_UPDATE_STATE,
+                    Arc::clone(&self.update_shared),
+                    info,
+                );
+                self.repaint();
+            }
+        } else if cmd == CMD_UPD_LATER {
+            self.update_available = None;
+            self.update_layout();
+            self.repaint();
+        }
+    }
+
     fn show_downloads_popup(&mut self, anchor: RECT) {
         let mut entries = Vec::new();
         {
@@ -3912,6 +4088,26 @@ impl BrowserApp {
             }
             HitTarget::BannerDismissPassword => {
                 self.pending_password = None;
+                self.update_layout();
+                self.repaint();
+            }
+            HitTarget::BannerApplyUpdate => {
+                if let Some(info) = self.update_available.take() {
+                    self.update_downloading = Some((info.version.clone(), 0));
+                    spawn_update_download_and_apply(
+                        self.hwnd.0 as isize,
+                        WM_APP_UPDATE_STATE,
+                        Arc::clone(&self.update_shared),
+                        info,
+                    );
+                    self.repaint();
+                }
+            }
+            HitTarget::BannerUpdateNotes => {
+                self.show_update_notes_popup(rect);
+            }
+            HitTarget::BannerDismissUpdate => {
+                self.update_available = None;
                 self.update_layout();
                 self.repaint();
             }
@@ -4840,6 +5036,147 @@ impl BrowserApp {
                         target: HitTarget::BannerDismissPassword,
                         rect: dismiss_r,
                     });
+                } else if let Some((ver, pct)) = &self.update_downloading {
+                    let badge_w = self.scale(108);
+                    let badge_r = RECT {
+                        left: w - pad - badge_w,
+                        top: by,
+                        right: w - pad,
+                        bottom: by + bh,
+                    };
+                    let msg = if *pct > 0 {
+                        format!("Downloading LiteBrowser RS {}... {}%", ver, pct)
+                    } else {
+                        format!("Downloading LiteBrowser RS {}...", ver)
+                    };
+                    let msg_r = RECT {
+                        left: sb_x0 + self.scale(12),
+                        top: cur_y,
+                        right: (badge_r.left - self.scale(10)).max(sb_x0 + self.scale(80)),
+                        bottom: cur_y + ban_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        &msg,
+                        msg_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    draw_rounded_pill(mem_dc, badge_r, COL_ACCENT_DARK, COL_ACCENT_DARK, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Updating...",
+                        badge_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                } else if let Some(upd) = &self.update_available {
+                    let later_w = self.scale(66);
+                    let apply_w = self.scale(124);
+                    let notes_w = self.scale(96);
+                    let later_r = RECT {
+                        left: w - pad - later_w,
+                        top: by,
+                        right: w - pad,
+                        bottom: by + bh,
+                    };
+                    let apply_r = RECT {
+                        left: later_r.left - bgap - apply_w,
+                        top: by,
+                        right: later_r.left - bgap,
+                        bottom: by + bh,
+                    };
+                    let notes_r = RECT {
+                        left: apply_r.left - bgap - notes_w,
+                        top: by,
+                        right: apply_r.left - bgap,
+                        bottom: by + bh,
+                    };
+                    let summary = first_release_highlight(&upd.notes);
+                    let msg = if summary.is_empty() {
+                        format!(
+                            "Update available: from v{} to {}",
+                            CURRENT_VERSION, upd.version
+                        )
+                    } else {
+                        format!(
+                            "Update: from v{} to {}  •  {}",
+                            CURRENT_VERSION, upd.version, summary
+                        )
+                    };
+                    let msg_r = RECT {
+                        left: sb_x0 + self.scale(12),
+                        top: cur_y,
+                        right: (notes_r.left - self.scale(10)).max(sb_x0 + self.scale(80)),
+                        bottom: cur_y + ban_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        &msg,
+                        msg_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    let notes_bg = if self.hover_target == HitTarget::BannerUpdateNotes {
+                        COL_TAB_HOVER
+                    } else {
+                        COL_PILL_BG
+                    };
+                    draw_rounded_pill(mem_dc, notes_r, notes_bg, COL_BORDER, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "What's New",
+                        notes_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerUpdateNotes,
+                        rect: notes_r,
+                    });
+
+                    let apply_bg = if self.hover_target == HitTarget::BannerApplyUpdate {
+                        rgb(38, 166, 112)
+                    } else {
+                        COL_ACCENT_ADBLOCK
+                    };
+                    draw_rounded_pill(mem_dc, apply_r, apply_bg, apply_bg, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Update & Restart",
+                        apply_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerApplyUpdate,
+                        rect: apply_r,
+                    });
+
+                    let later_bg = if self.hover_target == HitTarget::BannerDismissUpdate {
+                        COL_TAB_HOVER
+                    } else {
+                        COL_PILL_BG
+                    };
+                    draw_rounded_pill(mem_dc, later_r, later_bg, COL_BORDER, self.scale(6));
+                    draw_text(
+                        mem_dc,
+                        "Later",
+                        later_r,
+                        self.font_small,
+                        COL_TEXT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    self.hit_rects.push(ButtonRect {
+                        target: HitTarget::BannerDismissUpdate,
+                        rect: later_r,
+                    });
                 } else {
                 let dont_w = self.scale(158);
                 let later_w = self.scale(72);
@@ -5577,6 +5914,7 @@ fn brighten(col: COLORREF, delta: u8) -> COLORREF {
 }
 
 fn main() {
+    cleanup_old_update_binary();
     disable_eco_qos();
     init_app_user_model_id();
     unsafe {
@@ -6038,6 +6376,10 @@ unsafe extern "system" fn wnd_proc(
             app.on_vault_auth_done(wparam.0);
             LRESULT(0)
         }
+        WM_APP_UPDATE_STATE => {
+            app.on_update_state_changed();
+            LRESULT(0)
+        }
         WM_APP_OMNIBOX_ESC => {
             let _ = ShowWindow(app.suggest_popup, SW_HIDE);
             app.focus_active_webview();
@@ -6483,6 +6825,73 @@ Start-Process 'ms-settings:defaultapps'"#
     let _ = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
         .spawn();
+}
+
+fn clean_md_line(s: &str) -> String {
+    s.replace("**", "")
+        .replace('`', "")
+        .replace("&mdash;", "—")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
+}
+
+fn first_release_highlight(notes: &str) -> String {
+    for raw in notes.lines() {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            let cleaned = clean_md_line(rest);
+            if !cleaned.is_empty() {
+                // Take the short headline before ':' if present, else truncate cleanly
+                let head = cleaned.split(':').next().unwrap_or(&cleaned).trim();
+                return truncate_str(head, 56);
+            }
+        }
+    }
+    String::new()
+}
+
+fn format_release_notes_lines(notes: &str, max_chars: usize) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for raw in notes.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("## ") {
+            continue;
+        }
+        if let Some(heading) = t.strip_prefix("### ") {
+            let h = clean_md_line(heading);
+            if !h.is_empty() {
+                out.push((RI_STAR_FILL, truncate_str(&h, max_chars)));
+            }
+            continue;
+        }
+        let body = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("* "))
+            .unwrap_or(t);
+        let cleaned = clean_md_line(body);
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Word-wrap into tidy readable lines inside the dark popup
+        let mut cur = String::new();
+        let mut first = true;
+        for word in cleaned.split_whitespace() {
+            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > max_chars {
+                out.push((if first { "•" } else { "" }, cur));
+                cur = String::new();
+                first = false;
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        if !cur.is_empty() {
+            out.push((if first { "•" } else { "" }, cur));
+        }
+    }
+    out
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
