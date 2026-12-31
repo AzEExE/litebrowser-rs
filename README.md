@@ -17,12 +17,14 @@
   - Task-Manager-accurate live Private Working Set RAM indicator (`NtQueryInformationProcess` `VM_COUNTERS_EX2`).
 - **Productivity & UI:**
   - Borderless crimson dark theme with Horizontal Tabs & Draggable Vertical Sidebar Tabs (with 16th-tab suggestion banner).
+  - **Draggable Tabs:** Live tab reordering (horizontal & vertical), tear-off to a new browser window at the drop cursor, and cross-window merge via `WM_COPYDATA`.
   - **Split View (`Ctrl+Shift+S`)** with draggable divider.
   - **Workspaces** (`Daily` / `Dev` / `Media`, `Ctrl+1/2/3`) with 0-MB auto-discard on switch.
   - **Fuzzy Command Palette (`Ctrl+K`)**, real-time search suggestions dropdown with `Tab` completion (`Ctrl+L` / `Ctrl+E`), Find in Page (`Ctrl+F`), Bookmarks Bar (`Ctrl+Shift+B`), Downloads tracking with completion dot & shake animation, Auto-PiP with taskbar grouping.
-  - Silent in-browser dark banners for downloads, site permissions, and HTTPS password capture (zero Windows popups).
+  - **Zero-RAM GitHub Auto-Updater:** Checks `blood-v*` releases on startup (or manually in `lite://settings`), shows a silent update banner, verifies the PE header, and atomically swaps + relaunches.
+  - Silent in-browser dark banners for downloads, site permissions, updates, and HTTPS password capture (zero Windows popups).
 - **Security & Data:**
-  - Windows DPAPI encrypted password vault (`%APPDATA%\LiteBrowserBlood\vault.bin`) + searchable `lite://passwords` tab.
+  - Windows DPAPI encrypted password vault (`%APPDATA%\LiteBrowserBlood\vault.bin`) + searchable `lite://passwords` tab with **Windows Security / Hello OS verification gate** (plaintext passwords never embedded in the DOM, 30s auto-hide, Lock Vault button, direct Win32 clipboard copy).
   - WebView2 AES-256-GCM + DPAPI encrypted cookie store + Netscape `cookies.txt` importer (paste or file picker, supports `#HttpOnly_`, `Secure`, and expiry timestamps).
   - Built-in HTTPS-Only mode, tracking parameter stripping, and YouTube network + cosmetic adblocking.
 

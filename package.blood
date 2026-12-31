@@ -1,6 +1,6 @@
 Package {
     name: "litebrowser_blood"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "litebrowser_blood.main"
     src: "src"
     windows: Windows {
@@ -28,6 +28,7 @@ Package {
                 "winhttp",
                 "comctl32",
                 "comdlg32",
+                "credui",
                 "shlwapi"
             ]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]

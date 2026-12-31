@@ -232,6 +232,10 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
         <div><label>Default Browser (Windows 11)</label><div class="desc">Register LiteBrowser Blood in Windows Settings &rarr; Default Apps</div></div>
         <button class="primary" onclick="post({type:'register_default'})">Set as Default Browser</button>
       </div>
+      <div class="row">
+        <div><label>Software Updates (Blood Edition v0.1.1)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
+        <button onclick="post({type:'check_updates'})">Check for Updates</button>
+      </div>
     </div>
     <div class="card">
       <h2>Encrypted Password Vault ($pw_s saved)</h2>
@@ -336,7 +340,12 @@ pub fn render_passwords_html(entries_json: str) -> str {
   .empty{color:#8c8fa6;text-align:center;padding:36px}
 </style></head><body>
 <div class="wrap">
-  <div class="top"><h1 id="hdr">Passwords</h1><input class="search" placeholder="Search by site, URL, or username..." oninput="render(this.value)"/></div>
+  <div class="top">
+    <h1 id="hdr">Passwords</h1>
+    <input class="search" placeholder="Search by site, URL, or username..." oninput="render(this.value)"/>
+    <button onclick="post({type:'lock_vault'})">Lock Vault</button>
+  </div>
+  <div style="font-size:12px;color:#9ea0b8">Encrypted locally in <code>vault.bin</code> (Windows DPAPI) &mdash; Windows Security / PIN verification required to view or copy passwords.</div>
   <div class="top">
     <input id="aUrl" placeholder="Site URL (https://...)" style="flex:1"/>
     <input id="aUser" placeholder="Username / Email" style="flex:1"/>
@@ -347,14 +356,53 @@ pub fn render_passwords_html(entries_json: str) -> str {
 </div>
 <script>
   const DATA = $entries_json;
-  const shown = new Set();
+  const revealTimers = {};
   function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
   function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
-  function copy(t){ if(navigator.clipboard) navigator.clipboard.writeText(t); }
+  function copyUser(t, btn){
+    if(navigator.clipboard) navigator.clipboard.writeText(t||'');
+    if(btn){ const p=btn.textContent; btn.textContent='Copied!'; setTimeout(()=>btn.textContent=p, 1100); }
+  }
   function addPw(){
     const url=document.getElementById('aUrl').value.trim(), username=document.getElementById('aUser').value.trim(), password=document.getElementById('aPass').value;
     if(url&&password) post({type:'add_password', url, username, password});
   }
+  function hideOne(i){
+    const el=document.getElementById('pw-sec-'+i), btn=document.getElementById('pw-rev-'+i);
+    if(el){ el.innerHTML='&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;'; el.dataset.shown='0'; }
+    if(btn) btn.textContent='Show';
+    if(revealTimers[i]){ clearTimeout(revealTimers[i]); delete revealTimers[i]; }
+  }
+  function reqReveal(i){
+    const el=document.getElementById('pw-sec-'+i), btn=document.getElementById('pw-rev-'+i);
+    if(el && el.dataset.shown==='1'){ hideOne(i); return; }
+    if(btn) btn.textContent='Verify...';
+    post({type:'reveal_password', index:i});
+  }
+  window.__liteRevealPassword = function(i, pass){
+    const el=document.getElementById('pw-sec-'+i), btn=document.getElementById('pw-rev-'+i);
+    if(!el) return;
+    el.textContent = pass; el.dataset.shown = '1';
+    if(btn) btn.textContent = 'Hide';
+    if(revealTimers[i]) clearTimeout(revealTimers[i]);
+    revealTimers[i] = setTimeout(()=>hideOne(i), 30000);
+  };
+  window.__liteResetRevealButtons = function(){
+    document.querySelectorAll('[id^="pw-rev-"]').forEach(btn=>{
+      const i = btn.id.replace('pw-rev-','');
+      const el = document.getElementById('pw-sec-'+i);
+      btn.textContent = (el && el.dataset.shown==='1') ? 'Hide' : 'Show';
+    });
+  };
+  window.__liteLockPasswords = function(){
+    document.querySelectorAll('[id^="pw-sec-"]').forEach(el=>hideOne(el.id.replace('pw-sec-','')));
+  };
+  window.__liteCopyDone = function(i){
+    const btn=document.getElementById('pw-cp-'+i);
+    if(!btn) return;
+    btn.textContent='Copied!';
+    setTimeout(()=>btn.textContent='Copy Pass', 1100);
+  };
   function render(q){
     q=(q||'').toLowerCase();
     const list=document.getElementById('list');
@@ -363,13 +411,11 @@ pub fn render_passwords_html(entries_json: str) -> str {
       const hay=((p.name||'')+' '+(p.url||'')+' '+(p.username||'')).toLowerCase();
       if(q && !hay.includes(q)) return;
       n++;
-      const vis=shown.has(i);
-      html+='<div class="card"><div class="meta"><div class="site">'+esc(p.name||p.url)+'</div><div class="usr">'+esc(p.username)+' &middot; '+esc(p.url)+'</div><div class="pw">'+(vis?esc(p.password):'&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;')+'</div></div><div class="acts"><button onclick="toggle('+i+')">'+(vis?'Hide':'Show')+'</button><button onclick="copy(DATA['+i+'].username)">Copy User</button><button onclick="copy(DATA['+i+'].password)">Copy Pass</button><button class="danger" onclick="post({type:\'delete_password\',index:'+i+'})">&times;</button></div></div>';
+      html+='<div class="card"><div class="meta"><div class="site">'+esc(p.name||p.url)+'</div><div class="usr">'+esc(p.username)+' &middot; '+esc(p.url)+'</div><div class="pw" id="pw-sec-'+i+'" data-shown="0">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div></div><div class="acts"><button id="pw-rev-'+i+'" onclick="reqReveal('+i+')">Show</button><button onclick="copyUser(DATA['+i+'].username,this)">Copy User</button><button id="pw-cp-'+i+'" class="primary" onclick="post({type:\'copy_password\',index:'+i+'})">Copy Pass</button><button class="danger" onclick="post({type:\'delete_password\',index:'+i+'})">&times;</button></div></div>';
     });
     document.getElementById('hdr').textContent = 'Passwords (' + n + ')';
     list.innerHTML = html || '<div class="empty">No matching saved passwords.</div>';
   }
-  function toggle(i){ if(shown.has(i)) shown.delete(i); else shown.add(i); render(document.querySelector('.search').value); }
   render('');
 </script>
 </body></html>

@@ -10,6 +10,7 @@
 #include <propsys.h>
 #include <propvarutil.h>
 #include <wincrypt.h>
+#include <wincred.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <winhttp.h>
@@ -213,7 +214,95 @@ static void vault_add_entry(const char *title, const char *url, const char *user
     const char *p3 = "\",\"username\":\""; memcpy(next + len, p3, strlen(p3)); len += strlen(p3); json_append_escaped(&next, &len, &cap, user);
     const char *p4 = "\",\"password\":\""; memcpy(next + len, p4, strlen(p4)); len += strlen(p4); json_append_escaped(&next, &len, &cap, pass);
     const char *p5 = "\"}]"; memcpy(next + len, p5, strlen(p5)); len += strlen(p5); next[len] = 0;
-    save_vault_json(next); free(next); free(cur);
+    save_vault_json(next);
+    SecureZeroMemory(next, cap); free(next);
+    SecureZeroMemory(cur, strlen(cur)); free(cur);
+}
+
+static char *load_vault_redacted_json(uint64_t *out_count) {
+    char *raw = load_vault_json(out_count);
+    size_t cap = strlen(raw) + 64, len = 0;
+    char *out = (char *)malloc(cap);
+    const char *p = raw;
+    while (*p) {
+        if (strncmp(p, "\"password\":\"", 12) == 0) {
+            if (len + 16 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            memcpy(out + len, "\"password\":\"\"", 13); len += 13;
+            p += 12;
+            while (*p && *p != '"') { if (*p == '\\' && p[1]) p += 2; else p++; }
+            if (*p == '"') p++;
+        } else {
+            if (len + 4 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            out[len++] = *p++;
+        }
+    }
+    out[len] = 0;
+    SecureZeroMemory(raw, strlen(raw)); free(raw);
+    return out;
+}
+
+static BOOL vault_get_password_by_index(int target_idx, char *out, size_t cap) {
+    uint64_t cnt = 0; char *raw = load_vault_json(&cnt);
+    const char *p = raw; int cur = 0; BOOL ok = FALSE;
+    while ((p = strstr(p, "\"password\":\"")) != NULL) {
+        p += 12;
+        if (cur == target_idx) {
+            size_t i = 0;
+            while (*p && *p != '"' && i + 1 < cap) {
+                if (*p == '\\' && p[1]) { p++; out[i++] = *p++; }
+                else out[i++] = *p++;
+            }
+            out[i] = 0; ok = TRUE; break;
+        }
+        cur++;
+    }
+    SecureZeroMemory(raw, strlen(raw)); free(raw);
+    return ok;
+}
+
+static void vault_delete_entry(int target_idx) {
+    uint64_t cnt = 0; char *raw = load_vault_json(&cnt);
+    size_t cap = strlen(raw) + 64, len = 0;
+    char *out = (char *)malloc(cap); out[len++] = '[';
+    const char *p = raw; int cur = 0, kept = 0;
+    while (*p) {
+        while (*p && *p != '{') p++;
+        if (*p != '{') break;
+        const char *start = p; int depth = 0; BOOL in_str = FALSE;
+        while (*p) {
+            if (*p == '"' && (p == start || p[-1] != '\\')) in_str = !in_str;
+            else if (!in_str) { if (*p == '{') depth++; else if (*p == '}' && --depth == 0) { p++; break; } }
+            p++;
+        }
+        if (cur != target_idx) {
+            size_t obj_len = (size_t)(p - start);
+            if (len + obj_len + 8 >= cap) { cap = (cap + obj_len + 8) * 2; out = (char *)realloc(out, cap); }
+            if (kept > 0) out[len++] = ',';
+            memcpy(out + len, start, obj_len); len += obj_len; kept++;
+        }
+        cur++;
+    }
+    out[len++] = ']'; out[len] = 0;
+    save_vault_json(out);
+    SecureZeroMemory(out, cap); free(out);
+    SecureZeroMemory(raw, strlen(raw)); free(raw);
+}
+
+static BOOL copy_text_to_clipboard(HWND hwnd, const char *utf8) {
+    wchar_t *w = utf8_to_wstr(utf8, -1);
+    size_t bytes = (wcslen(w) + 1) * sizeof(wchar_t);
+    BOOL ok = FALSE;
+    if (OpenClipboard(hwnd)) {
+        EmptyClipboard();
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hg) {
+            void *dst = GlobalLock(hg);
+            if (dst) { memcpy(dst, w, bytes); GlobalUnlock(hg); ok = (SetClipboardData(CF_UNICODETEXT, hg) != NULL); }
+        }
+        CloseClipboard();
+    }
+    SecureZeroMemory(w, bytes); free(w);
+    return ok;
 }
 
 // ============================================================================
@@ -271,6 +360,11 @@ static void apply_app_identity(HWND hwnd) {
 #define WM_APP_PALETTE_ESC  (WM_APP + 63)
 #define WM_APP_RAM_UPDATED  (WM_APP + 64)
 #define WM_APP_IMPORT_COOKIES_FILE (WM_APP + 65)
+#define WM_APP_VAULT_AUTH   (WM_APP + 66)
+#define WM_APP_UPDATE_STATE (WM_APP + 67)
+
+#define BLOOD_VERSION "0.1.1"
+#define LBTB_MAGIC    0x4C425442UL
 
 enum {
     SC_NEW_TAB = 1, SC_NEW_PRIVATE, SC_CLOSE_TAB, SC_REOPEN_TAB, SC_FOCUS_OMNI,
@@ -329,7 +423,7 @@ typedef struct { char label[256]; char sublabel[96]; char url[1024]; int kind; i
 typedef struct { char filename[256]; char path[MAX_PATH]; char url[1024]; uint64_t received; uint64_t total; char state[24]; } DlItem;
 typedef struct { char title[128]; char url[1024]; } BmItem;
 
-typedef enum { BANNER_NONE = 0, BANNER_DOWNLOAD, BANNER_PERMISSION, BANNER_PASSWORD, BANNER_VERTICAL } BannerKind;
+typedef enum { BANNER_NONE = 0, BANNER_DOWNLOAD, BANNER_PERMISSION, BANNER_PASSWORD, BANNER_VERTICAL, BANNER_UPDATE } BannerKind;
 
 typedef struct {
     uint64_t brain;
@@ -405,6 +499,31 @@ typedef struct {
     int hit_count;
     HitKind hover_kind;
     int hover_idx;
+
+    // Windows Hello vault verification state
+    DWORD vault_unlock_until;
+    int pending_pw_action; // 1=reveal, 2=copy
+    int pending_pw_tab_id;
+    int pending_pw_idx;
+
+    // Auto-updater state
+    char upd_version[48];
+    char upd_url[1024];
+    char upd_notes[2048];
+    BOOL upd_downloading;
+
+    // Draggable tab state
+    int drag_tab_idx;
+    BOOL drag_active;
+    BOOL drag_outside;
+    POINT drag_start;
+    POINT drag_cur;
+
+    // Startup args (for torn-off tabs & default browser URL launch)
+    char startup_url[2048];
+    BOOL startup_private;
+    BOOL has_startup_pos;
+    int startup_x, startup_y;
 } App;
 
 static App g_app;
@@ -448,6 +567,11 @@ static void update_suggestions(void);
 static void handle_shortcut(int sc_id);
 static void refresh_bookmarks_bar(void);
 
+static DWORD WINAPI update_download_thread(LPVOID param);
+static void spawn_update_check(BOOL manual, DWORD delay_ms);
+static void move_tab_index(int from, int to);
+static void tear_off_or_merge_tab(int idx, POINT screen_pt);
+
 static void sync_omnibox(void) {
     if (g_app.active_tab < 0 || g_app.active_tab >= g_app.tab_count) return;
     const char *u = g_app.tabs[g_app.active_tab].url;
@@ -478,7 +602,13 @@ static void clear_active_banner(BOOL accept) {
     } else if (g_app.banner_kind == BANNER_PASSWORD && accept) {
         vault_add_entry(g_app.banner_pw_title, g_app.banner_pw_url, g_app.banner_pw_user, g_app.banner_pw_pass);
         set_toast("Saved login to vault");
+    } else if (g_app.banner_kind == BANNER_UPDATE && accept && !g_app.upd_downloading && g_app.upd_url[0]) {
+        g_app.upd_downloading = TRUE;
+        set_toast("Downloading Blood update...");
+        HANDLE uth = CreateThread(NULL, 0, update_download_thread, NULL, 0, NULL);
+        if (uth) CloseHandle(uth);
     }
+    SecureZeroMemory(g_app.banner_pw_pass, sizeof(g_app.banner_pw_pass));
     g_app.banner_args = NULL; g_app.banner_deferral = NULL;
     g_app.banner_kind = BANNER_NONE;
     layout_ui(); repaint();
@@ -532,15 +662,17 @@ static BOOL CALLBACK enum_pip_windows(HWND hwnd, LPARAM lp) {
 // ============================================================================
 // WinHTTP + Filter Updater
 // ============================================================================
-static char *winhttp_get(const char *url_utf8, size_t max_bytes) {
+static char *winhttp_get_ex(const char *url_utf8, size_t max_bytes, size_t *out_len) {
+    if (out_len) *out_len = 0;
     wchar_t *wurl = utf8_to_wstr(url_utf8, -1);
     URL_COMPONENTS uc = {0}; wchar_t host[256] = {0}, path[1024] = {0};
     uc.dwStructSize = sizeof(uc); uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) { free(wurl); return NULL; }
     free(wurl);
-    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
     if (!ses) return NULL;
-    WinHttpSetTimeouts(ses, 2500, 2500, 2500, 4000);
+    int rto = (max_bytes > 1024 * 1024) ? 20000 : 5000;
+    WinHttpSetTimeouts(ses, 4000, 4000, 4000, rto);
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     if (!con) { WinHttpCloseHandle(ses); return NULL; }
     HINTERNET req = WinHttpOpenRequest(con, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0);
@@ -555,9 +687,14 @@ static char *winhttp_get(const char *url_utf8, size_t max_bytes) {
             len += rd;
         }
         out[len] = 0;
+        if (out_len) *out_len = len;
     }
     WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
     return out;
+}
+
+static char *winhttp_get(const char *url_utf8, size_t max_bytes) {
+    return winhttp_get_ex(url_utf8, max_bytes, NULL);
 }
 
 static DWORD WINAPI filter_update_thread(LPVOID lp) {
@@ -903,7 +1040,10 @@ static char *serialize_downloads_json(void) {
 static void render_internal(int idx, const char *url) {
     Tab *t = &g_app.tabs[idx]; if (!t->webview) return;
     uint64_t pw_count = 0;
-    char *extra = (strcmp(url, "lite://downloads") == 0) ? serialize_downloads_json() : load_vault_json(&pw_count);
+    char *extra = NULL;
+    if (strcmp(url, "lite://downloads") == 0) extra = serialize_downloads_json();
+    else if (strcmp(url, "lite://passwords") == 0 || strcmp(url, "lite://settings") == 0) extra = load_vault_redacted_json(&pw_count);
+    else extra = _strdup("[]");
     size_t cap = 256 * 1024; uint8_t *buf = (uint8_t *)malloc(cap);
     uint32_t n = lb_render_internal_page(g_app.brain, (const uint8_t *)url, strlen(url), (const uint8_t *)extra, strlen(extra), pw_count, buf, cap - 1);
     buf[n] = 0; wchar_t *whtml = utf8_to_wstr((const char *)buf, (int)n);
@@ -1362,6 +1502,234 @@ static void register_default_browser_blood(void) {
     ShellExecuteW(NULL, L"open", L"powershell.exe", cmd, NULL, SW_HIDE);
 }
 
+// ============================================================================
+// Windows Hello / OS Verification Gate (Passwords), Auto-Updater, Draggable Tabs
+// ============================================================================
+static DWORD WINAPI vault_auth_thread(LPVOID param) {
+    (void)param;
+    CREDUI_INFOW ui; ZeroMemory(&ui, sizeof(ui));
+    ui.cbSize = sizeof(ui);
+    ui.hwndParent = g_app.hwnd;
+    ui.pszCaptionText = L"LiteBrowser Blood — Password Vault";
+    ui.pszMessageText = L"Verify your Windows identity to reveal or copy this saved password.";
+    ULONG auth_pkg = 0; void *out_buf = NULL; ULONG out_sz = 0; BOOL save = FALSE;
+    DWORD err = CredUIPromptForWindowsCredentialsW(
+        &ui, 0, &auth_pkg, NULL, 0, &out_buf, &out_sz, &save,
+        CREDUIWIN_ENUMERATE_CURRENT_USER);
+    if (out_buf) { SecureZeroMemory(out_buf, out_sz); CoTaskMemFree(out_buf); }
+    PostMessageW(g_app.hwnd, WM_APP_VAULT_AUTH, (WPARAM)(err == ERROR_SUCCESS ? 1 : 0), 0);
+    return 0;
+}
+
+static void execute_pending_pw_action(void) {
+    int tidx = find_tab_by_id(g_app.pending_pw_tab_id);
+    int pidx = g_app.pending_pw_idx;
+    int act  = g_app.pending_pw_action;
+    g_app.pending_pw_action = 0;
+    if (tidx < 0 || !g_app.tabs[tidx].webview || pidx < 0) return;
+    char pw[512] = {0};
+    if (!vault_get_password_by_index(pidx, pw, sizeof(pw))) { set_toast("Password entry not found"); return; }
+    void *wv = g_app.tabs[tidx].webview; void **wvt = *(void ***)wv;
+    if (act == 1) {
+        char esc[1200] = {0}; size_t j = 0;
+        for (size_t i = 0; pw[i] && j + 4 < sizeof(esc); i++) {
+            if (pw[i] == '\\' || pw[i] == '"' || pw[i] == '\'') esc[j++] = '\\';
+            if (pw[i] == '\n') { esc[j++] = '\\'; esc[j++] = 'n'; }
+            else if (pw[i] == '\r') { esc[j++] = '\\'; esc[j++] = 'r'; }
+            else esc[j++] = pw[i];
+        }
+        char js[1400]; _snprintf(js, sizeof(js), "window.__liteRevealPassword && window.__liteRevealPassword(%d, \"%s\");", pidx, esc);
+        wchar_t *wjs = utf8_to_wstr(js, -1);
+        ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))wvt[29])(wv, wjs, NULL);
+        SecureZeroMemory(wjs, (wcslen(wjs) + 1) * sizeof(wchar_t)); free(wjs);
+        SecureZeroMemory(js, sizeof(js)); SecureZeroMemory(esc, sizeof(esc));
+    } else if (act == 2) {
+        if (copy_text_to_clipboard(g_app.hwnd, pw)) {
+            wchar_t wjs[128]; _snwprintf(wjs, 128, L"window.__liteCopyDone && window.__liteCopyDone(%d);", pidx);
+            ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))wvt[29])(wv, wjs, NULL);
+            set_toast("Password copied to clipboard");
+        }
+    }
+    SecureZeroMemory(pw, sizeof(pw));
+}
+
+static void request_pw_action(int tab_idx, int pw_idx, int action) {
+    if (tab_idx < 0 || tab_idx >= g_app.tab_count) return;
+    g_app.pending_pw_action = action;
+    g_app.pending_pw_tab_id = g_app.tabs[tab_idx].id;
+    g_app.pending_pw_idx    = pw_idx;
+    if (g_app.vault_unlock_until > GetTickCount()) {
+        execute_pending_pw_action();
+        return;
+    }
+    HANDLE th = CreateThread(NULL, 0, vault_auth_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+
+static void cleanup_old_update_binary(void) {
+    wchar_t cur[MAX_PATH] = {0}; GetModuleFileNameW(NULL, cur, MAX_PATH);
+    wchar_t old_p[MAX_PATH + 8], new_p[MAX_PATH + 8];
+    _snwprintf(old_p, MAX_PATH + 8, L"%ls.old", cur);
+    _snwprintf(new_p, MAX_PATH + 8, L"%ls.new", cur);
+    DeleteFileW(old_p); DeleteFileW(new_p);
+}
+
+static BOOL is_newer_blood_version(const char *remote_tag, const char *current) {
+    const char *r = remote_tag;
+    if (strncmp(r, "blood-", 6) == 0) r += 6;
+    if (*r == 'v' || *r == 'V') r++;
+    int rv[4] = {0}, cv[4] = {0};
+    sscanf(r, "%d.%d.%d.%d", &rv[0], &rv[1], &rv[2], &rv[3]);
+    sscanf(current, "%d.%d.%d.%d", &cv[0], &cv[1], &cv[2], &cv[3]);
+    for (int i = 0; i < 4; i++) { if (rv[i] > cv[i]) return TRUE; if (rv[i] < cv[i]) return FALSE; }
+    return FALSE;
+}
+
+typedef struct { BOOL manual; DWORD delay_ms; } UpdCheckCtx;
+static DWORD WINAPI update_check_thread(LPVOID param) {
+    UpdCheckCtx *ctx = (UpdCheckCtx *)param;
+    BOOL manual = ctx->manual; DWORD delay = ctx->delay_ms; free(ctx);
+    if (delay > 0) Sleep(delay);
+    char *body = winhttp_get_ex("https://api.github.com/repos/AzEExE/litebrowser-rs/releases?per_page=10", 512 * 1024, NULL);
+    if (!body) {
+        if (manual) PostMessageW(g_app.hwnd, WM_APP_UPDATE_STATE, 5, 0);
+        return 0;
+    }
+    const char *p = body;
+    BOOL found_newer = FALSE;
+    while ((p = strstr(p, "\"tag_name\":\"blood-v")) != NULL) {
+        p += 12;
+        char tag[48] = {0}; size_t ti = 0;
+        while (*p && *p != '"' && ti + 1 < sizeof(tag)) tag[ti++] = *p++;
+        if (is_newer_blood_version(tag, BLOOD_VERSION)) {
+            const char *next_rel = strstr(p, "\"tag_name\":\"");
+            const char *exe = strstr(p, "litebrowser-blood.exe");
+            const char *dl = exe ? strstr(exe, "\"browser_download_url\":\"") : NULL;
+            if (dl && (!next_rel || dl < next_rel)) {
+                dl += 24; char url[1024] = {0}; size_t ui = 0;
+                while (*dl && *dl != '"' && ui + 1 < sizeof(url)) url[ui++] = *dl++;
+                strncpy(g_app.upd_version, tag, sizeof(g_app.upd_version) - 1);
+                strncpy(g_app.upd_url, url, sizeof(g_app.upd_url) - 1);
+                g_app.upd_notes[0] = 0;
+                const char *bpos = strstr(p, "\"body\":\"");
+                if (bpos && (!next_rel || bpos < next_rel)) json_get_str(bpos - 1, "body", g_app.upd_notes, sizeof(g_app.upd_notes));
+                found_newer = TRUE; break;
+            }
+        }
+    }
+    free(body);
+    if (found_newer) PostMessageW(g_app.hwnd, WM_APP_UPDATE_STATE, 1, 0);
+    else if (manual) PostMessageW(g_app.hwnd, WM_APP_UPDATE_STATE, 4, 0);
+    return 0;
+}
+
+static void spawn_update_check(BOOL manual, DWORD delay_ms) {
+    UpdCheckCtx *ctx = (UpdCheckCtx *)malloc(sizeof(UpdCheckCtx));
+    ctx->manual = manual; ctx->delay_ms = delay_ms;
+    HANDLE th = CreateThread(NULL, 0, update_check_thread, ctx, 0, NULL);
+    if (th) CloseHandle(th);
+}
+
+static DWORD WINAPI update_download_thread(LPVOID param) {
+    (void)param;
+    size_t sz = 0;
+    char *bin = winhttp_get_ex(g_app.upd_url, 16 * 1024 * 1024, &sz);
+    if (!bin || sz < 65536 || bin[0] != 'M' || bin[1] != 'Z') {
+        free(bin); g_app.upd_downloading = FALSE;
+        PostMessageW(g_app.hwnd, WM_APP_UPDATE_STATE, 5, 0);
+        return 0;
+    }
+    wchar_t cur[MAX_PATH] = {0}; GetModuleFileNameW(NULL, cur, MAX_PATH);
+    wchar_t old_p[MAX_PATH + 8], new_p[MAX_PATH + 8];
+    _snwprintf(old_p, MAX_PATH + 8, L"%ls.old", cur);
+    _snwprintf(new_p, MAX_PATH + 8, L"%ls.new", cur);
+    HANDLE f = CreateFileW(new_p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    BOOL ok = FALSE;
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0; ok = WriteFile(f, bin, (DWORD)sz, &wr, NULL) && wr == (DWORD)sz;
+        CloseHandle(f);
+    }
+    free(bin);
+    if (ok) {
+        DeleteFileW(old_p);
+        if (MoveFileExW(cur, old_p, MOVEFILE_REPLACE_EXISTING) && MoveFileExW(new_p, cur, MOVEFILE_REPLACE_EXISTING)) {
+            if (g_app.upd_notes[0]) {
+                wchar_t wn_path[MAX_PATH]; get_appdata_subpath(L"whats_new.txt", wn_path, MAX_PATH);
+                HANDLE wf = CreateFileW(wn_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (wf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(wf, g_app.upd_notes, (DWORD)strlen(g_app.upd_notes), &wr, NULL); CloseHandle(wf); }
+            }
+            PostMessageW(g_app.hwnd, WM_APP_UPDATE_STATE, 3, 0);
+            return 0;
+        }
+    }
+    g_app.upd_downloading = FALSE;
+    PostMessageW(g_app.hwnd, WM_APP_UPDATE_STATE, 5, 0);
+    return 0;
+}
+
+typedef struct { POINT pt; HWND found; } FindWndCtx;
+static BOOL CALLBACK enum_blood_windows_at(HWND hwnd, LPARAM lp) {
+    FindWndCtx *c = (FindWndCtx *)lp;
+    if (hwnd == g_app.hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    wchar_t cls[64] = {0}; GetClassNameW(hwnd, cls, 64);
+    if (wcscmp(cls, L"LiteBrowserBloodWindow") != 0) return TRUE;
+    RECT wr; GetWindowRect(hwnd, &wr);
+    if (PtInRect(&wr, c->pt)) { c->found = hwnd; return FALSE; }
+    return TRUE;
+}
+
+static void move_tab_index(int from, int to) {
+    if (from < 0 || from >= g_app.tab_count || to < 0 || to >= g_app.tab_count || from == to) return;
+    Tab tmp = g_app.tabs[from];
+    if (from < to) {
+        for (int i = from; i < to; i++) g_app.tabs[i] = g_app.tabs[i + 1];
+    } else {
+        for (int i = from; i > to; i--) g_app.tabs[i] = g_app.tabs[i - 1];
+    }
+    g_app.tabs[to] = tmp;
+    if (g_app.active_tab == from) g_app.active_tab = to;
+    else if (from < to && g_app.active_tab > from && g_app.active_tab <= to) g_app.active_tab--;
+    else if (from > to && g_app.active_tab >= to && g_app.active_tab < from) g_app.active_tab++;
+    if (g_app.split_tab == from) g_app.split_tab = to;
+    else if (from < to && g_app.split_tab > from && g_app.split_tab <= to) g_app.split_tab--;
+    else if (from > to && g_app.split_tab >= to && g_app.split_tab < from) g_app.split_tab++;
+    repaint();
+}
+
+static void tear_off_or_merge_tab(int idx, POINT screen_pt) {
+    if (idx < 0 || idx >= g_app.tab_count) return;
+    Tab *t = &g_app.tabs[idx];
+    FindWndCtx fc = { screen_pt, NULL };
+    EnumWindows(enum_blood_windows_at, (LPARAM)&fc);
+    if (fc.found) {
+        char payload[2100];
+        _snprintf(payload, sizeof(payload), "%d|%s", t->is_private ? 1 : 0, t->url);
+        COPYDATASTRUCT cds; cds.dwData = LBTB_MAGIC; cds.cbData = (DWORD)(strlen(payload) + 1); cds.lpData = payload;
+        SendMessageW(fc.found, WM_COPYDATA, (WPARAM)g_app.hwnd, (LPARAM)&cds);
+        SetForegroundWindow(fc.found);
+        if (g_app.tab_count <= 1) PostMessageW(g_app.hwnd, WM_CLOSE, 0, 0);
+        else close_tab(idx);
+        return;
+    }
+    if (g_app.tab_count <= 1) {
+        SetWindowPos(g_app.hwnd, NULL, screen_pt.x - sc(160), screen_pt.y - sc(18), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        return;
+    }
+    wchar_t exe[MAX_PATH] = {0}; GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wchar_t *wurl = utf8_to_wstr(t->url, -1);
+    wchar_t cmd[3072];
+    _snwprintf(cmd, 3072, L"\"%ls\" --pos %d,%d %ls--open-url \"%ls\"",
+        exe, (int)(screen_pt.x - sc(160)), (int)(screen_pt.y - sc(18)),
+        t->is_private ? L"--private " : L"", wurl);
+    free(wurl);
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        close_tab(idx);
+    }
+}
+
 static HRESULT on_web_message(void *ctx, void *sender, void *args) {
     int idx = find_tab_by_id(((TabCtx *)ctx)->tab_id); if (idx < 0 || !args) return S_OK;
     void **avt = *(void ***)args; LPWSTR wmsg = NULL;
@@ -1438,8 +1806,23 @@ static HRESULT on_web_message(void *ctx, void *sender, void *args) {
         char url[512] = {0}, user[256] = {0}, pass[256] = {0};
         if (json_get_str(msg, "url", url, sizeof(url)) && json_get_str(msg, "password", pass, sizeof(pass))) {
             json_get_str(msg, "username", user, sizeof(user));
-            vault_add_entry(url, url, user, pass); set_toast("Saved login to vault"); render_internal(idx, g_app.tabs[idx].url);
+            vault_add_entry(url, url, user, pass); SecureZeroMemory(pass, sizeof(pass));
+            set_toast("Saved login to vault"); render_internal(idx, g_app.tabs[idx].url);
         }
+    } else if (strcmp(type, "reveal_password") == 0 || strcmp(type, "copy_password") == 0) {
+        const char *p = strstr(msg, "\"index\":");
+        if (p) request_pw_action(idx, atoi(p + 8), strcmp(type, "reveal_password") == 0 ? 1 : 2);
+    } else if (strcmp(type, "delete_password") == 0) {
+        const char *p = strstr(msg, "\"index\":");
+        if (p) { vault_delete_entry(atoi(p + 8)); set_toast("Password deleted"); render_internal(idx, "lite://passwords"); }
+    } else if (strcmp(type, "lock_vault") == 0) {
+        g_app.vault_unlock_until = 0;
+        void **wvt = *(void ***)sender;
+        ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))wvt[29])(sender, L"window.__liteLockPasswords && window.__liteLockPasswords();", NULL);
+        set_toast("Vault locked");
+    } else if (strcmp(type, "check_updates") == 0) {
+        set_toast("Checking GitHub for Blood updates...");
+        spawn_update_check(TRUE, 0);
     }
     free(msg); return S_OK;
 }
@@ -1509,7 +1892,7 @@ static void create_tab_webview(int idx) {
 static HRESULT on_env_created(void *ctx, void *hr_p, void *env) {
     (void)ctx; if ((HRESULT)(intptr_t)hr_p < 0 || !env) return S_OK;
     com_addref(env); g_app.env = env;
-    if (g_app.tab_count == 0) open_new_tab_ex("lite://newtab", FALSE);
+    if (g_app.tab_count == 0) open_new_tab_ex(g_app.startup_url[0] ? g_app.startup_url : "lite://newtab", g_app.startup_private);
     else create_tab_webview(g_app.active_tab);
     return S_OK;
 }
@@ -1995,6 +2378,9 @@ static void paint_chrome(void) {
         } else if (g_app.banner_kind == BANNER_VERTICAL) {
             _snprintf(bmsg, sizeof(bmsg), "You have %d tabs open — try Vertical Tabs sidebar?", g_app.tab_count);
             ok_lbl = "Use Vertical Tabs"; no_lbl = "Later";
+        } else if (g_app.banner_kind == BANNER_UPDATE) {
+            _snprintf(bmsg, sizeof(bmsg), "Update available: blood-v%s -> %s", BLOOD_VERSION, g_app.upd_version);
+            ok_lbl = "Update Now"; no_lbl = "Later";
         }
         int right = w - pad;
         if (g_app.banner_kind == BANNER_VERTICAL) {
@@ -2004,7 +2390,7 @@ static void paint_chrome(void) {
             add_hit(HIT_BANNER_NEVER, 0, r_nev); right = r_nev.left - sc(6);
         }
         RECT r_no = { right - sc(74), cur_y + sc(5), right, cur_y + bh - sc(5) };
-        int ok_w = (g_app.banner_kind == BANNER_VERTICAL) ? sc(130) : sc(80);
+        int ok_w = (g_app.banner_kind == BANNER_VERTICAL) ? sc(130) : (g_app.banner_kind == BANNER_UPDATE ? sc(102) : sc(80));
         RECT r_ok = { r_no.left - sc(6) - ok_w, cur_y + sc(5), r_no.left - sc(6), cur_y + bh - sc(5) };
         draw_txt(mdc, bmsg, (RECT){sb + sc(12), cur_y, r_ok.left - sc(10), cur_y + bh}, g_app.font_sm, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         round_pill(mdc, r_ok, (g_app.banner_kind == BANNER_DOWNLOAD || g_app.banner_kind == BANNER_PERMISSION) ? COL_GREEN : COL_CRIMSON, COL_BORDER, sc(6));
@@ -2372,6 +2758,33 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int logical = (x * 96) / g_app.dpi; if (logical < 196) logical = 196; if (logical > 440) logical = 440;
                 lb_set_sidebar_width(g_app.brain, logical); layout_ui(); repaint(); return 0;
             }
+            if (g_app.drag_tab_idx >= 0) {
+                g_app.drag_cur.x = x; g_app.drag_cur.y = y;
+                if (!g_app.drag_active && (abs(x - g_app.drag_start.x) > sc(6) || abs(y - g_app.drag_start.y) > sc(6))) {
+                    g_app.drag_active = TRUE;
+                }
+                if (g_app.drag_active) {
+                    int sb = sidebar_w();
+                    BOOL out = (sb > 0) ? (x < -sc(12) || x > sb + sc(32)) : (y < -sc(14) || y > tab_bar_h() + sc(28));
+                    if (out != g_app.drag_outside) {
+                        g_app.drag_outside = out;
+                        if (out) set_toast("Release to detach / merge tab");
+                    }
+                    if (!out) {
+                        POINT pt = { x, y };
+                        for (int i = 0; i < g_app.hit_count; i++) {
+                            if (g_app.hits[i].kind == HIT_TAB && PtInRect(&g_app.hits[i].rc, pt) && g_app.hits[i].index != g_app.drag_tab_idx) {
+                                int dst = g_app.hits[i].index;
+                                move_tab_index(g_app.drag_tab_idx, dst);
+                                g_app.drag_tab_idx = dst;
+                                break;
+                            }
+                        }
+                    }
+                    SetCursor(LoadCursorW(NULL, out ? IDC_SIZEALL : IDC_HAND));
+                }
+                return 0;
+            }
             POINT pt = { x, y }; HitKind hk = HIT_NONE; int hi = -1;
             for (int i = 0; i < g_app.hit_count; i++) if (PtInRect(&g_app.hits[i].rc, pt)) { hk = g_app.hits[i].kind; hi = g_app.hits[i].index; break; }
             if (hk != g_app.hover_kind || hi != g_app.hover_idx) { g_app.hover_kind = hk; g_app.hover_idx = hi; repaint(); }
@@ -2385,11 +2798,42 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int div_x = cr.left + (int)((cr.right - cr.left) * g_app.split_ratio);
                 if (abs(x - div_x) <= sc(5) && y >= cr.top) { g_app.dragging_split = TRUE; SetCapture(hwnd); return 0; }
             }
+            POINT pt = { x, y };
+            BOOL hit_close = FALSE;
+            int hit_tab = -1;
+            for (int i = 0; i < g_app.hit_count; i++) {
+                if (PtInRect(&g_app.hits[i].rc, pt)) {
+                    if (g_app.hits[i].kind == HIT_TAB_CLOSE) { hit_close = TRUE; break; }
+                    if (g_app.hits[i].kind == HIT_TAB) { hit_tab = g_app.hits[i].index; break; }
+                }
+            }
+            if (!hit_close && hit_tab >= 0) {
+                switch_to_tab(hit_tab);
+                g_app.drag_tab_idx = hit_tab;
+                g_app.drag_active = FALSE;
+                g_app.drag_outside = FALSE;
+                g_app.drag_start = pt;
+                g_app.drag_cur = pt;
+                SetCapture(hwnd);
+                return 0;
+            }
             on_click(x, y); return 0;
         }
         case WM_LBUTTONUP:
             if (g_app.dragging_split) { g_app.dragging_split = FALSE; ReleaseCapture(); repaint(); return 0; }
             if (g_app.dragging_sidebar) { g_app.dragging_sidebar = FALSE; ReleaseCapture(); return 0; }
+            if (g_app.drag_tab_idx >= 0) {
+                int idx = g_app.drag_tab_idx;
+                BOOL detach = g_app.drag_active && g_app.drag_outside;
+                g_app.drag_tab_idx = -1; g_app.drag_active = FALSE; g_app.drag_outside = FALSE;
+                ReleaseCapture();
+                if (detach) {
+                    POINT sp; GetCursorPos(&sp);
+                    tear_off_or_merge_tab(idx, sp);
+                }
+                repaint();
+                return 0;
+            }
             return 0;
         case WM_MBUTTONDOWN: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
@@ -2492,6 +2936,56 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (tidx >= 0 && g_app.tabs[tidx].webview) import_netscape_cookies_from_file(g_app.tabs[tidx].webview);
             return 0;
         }
+        case WM_APP_VAULT_AUTH: {
+            if (wp == 1) {
+                g_app.vault_unlock_until = GetTickCount() + 60000;
+                execute_pending_pw_action();
+            } else {
+                int tidx = find_tab_by_id(g_app.pending_pw_tab_id);
+                g_app.pending_pw_action = 0;
+                if (tidx >= 0 && g_app.tabs[tidx].webview) {
+                    void **wvt = *(void ***)g_app.tabs[tidx].webview;
+                    ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))wvt[29])(g_app.tabs[tidx].webview, L"window.__liteResetRevealButtons && window.__liteResetRevealButtons();", NULL);
+                }
+                set_toast("Windows verification cancelled");
+            }
+            return 0;
+        }
+        case WM_APP_UPDATE_STATE: {
+            if (wp == 1) {
+                clear_active_banner(FALSE);
+                g_app.banner_kind = BANNER_UPDATE;
+                layout_ui(); repaint();
+            } else if (wp == 3) {
+                wchar_t exe[MAX_PATH] = {0}; GetModuleFileNameW(NULL, exe, MAX_PATH);
+                STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+                PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+                if (CreateProcessW(exe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                }
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else if (wp == 4) {
+                set_toast("LiteBrowser Blood is up to date (v" BLOOD_VERSION ")");
+            } else if (wp == 5) {
+                set_toast("Update check/download failed");
+            }
+            return 0;
+        }
+        case WM_COPYDATA: {
+            const COPYDATASTRUCT *cds = (const COPYDATASTRUCT *)lp;
+            if (cds && cds->dwData == LBTB_MAGIC && cds->lpData && cds->cbData > 2) {
+                const char *payload = (const char *)cds->lpData;
+                const char *bar = strchr(payload, '|');
+                if (bar && bar[1]) {
+                    BOOL priv = (payload[0] == '1');
+                    open_new_tab_ex(bar + 1, priv);
+                    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    return 1;
+                }
+            }
+            return 0;
+        }
         case WM_APP_FILTERS_DONE:
             load_cached_filters_from_disk(); set_toast("Filter lists updated!");
             if (g_app.active_tab >= 0 && strcmp(g_app.tabs[g_app.active_tab].url, "lite://settings") == 0) render_internal(g_app.active_tab, "lite://settings");
@@ -2528,8 +3022,29 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 int lb_run_browser(uint64_t brain_handle) {
     memset(&g_app, 0, sizeof(g_app));
-    g_app.brain = brain_handle; g_app.suggest_sel = -1; g_app.split_tab = -1; g_app.split_ratio = 0.5;
+    g_app.brain = brain_handle; g_app.suggest_sel = -1; g_app.split_tab = -1; g_app.split_ratio = 0.5; g_app.drag_tab_idx = -1;
     InitializeCriticalSection(&g_app.suggest_cs);
+    cleanup_old_update_binary();
+
+    // Parse CLI arguments (--open-url, --private, --pos X,Y, or bare URL from default browser launch)
+    {
+        int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; i++) {
+                if (wcscmp(argv[i], L"--private") == 0) { g_app.startup_private = TRUE; }
+                else if (wcscmp(argv[i], L"--open-url") == 0 && i + 1 < argc) {
+                    char *u = wstr_to_utf8(argv[++i]);
+                    strncpy(g_app.startup_url, u, sizeof(g_app.startup_url) - 1); free(u);
+                } else if (wcscmp(argv[i], L"--pos") == 0 && i + 1 < argc) {
+                    if (swscanf(argv[++i], L"%d,%d", &g_app.startup_x, &g_app.startup_y) == 2) g_app.has_startup_pos = TRUE;
+                } else if (argv[i][0] != L'-' && !g_app.startup_url[0]) {
+                    char *u = wstr_to_utf8(argv[i]);
+                    strncpy(g_app.startup_url, u, sizeof(g_app.startup_url) - 1); free(u);
+                }
+            }
+            LocalFree(argv);
+        }
+    }
 
     disable_eco_qos();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2562,7 +3077,9 @@ int lb_run_browser(uint64_t brain_handle) {
     WNDCLASSW pwc = {0}; pwc.lpfnWndProc = suggest_wnd_proc; pwc.hInstance = hinst; pwc.lpszClassName = L"LiteBrowserBloodSuggest"; pwc.hCursor = LoadCursorW(NULL, IDC_ARROW); RegisterClassW(&pwc);
     WNDCLASSW kwc = {0}; kwc.lpfnWndProc = palette_wnd_proc; kwc.hInstance = hinst; kwc.lpszClassName = L"LiteBrowserBloodPalette"; kwc.hCursor = LoadCursorW(NULL, IDC_ARROW); RegisterClassW(&kwc);
 
-    g_app.hwnd = CreateWindowExW(0, L"LiteBrowserBloodWindow", L"LiteBrowser Blood", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820, NULL, NULL, hinst, NULL);
+    int wx = g_app.has_startup_pos ? g_app.startup_x : CW_USEDEFAULT;
+    int wy = g_app.has_startup_pos ? g_app.startup_y : CW_USEDEFAULT;
+    g_app.hwnd = CreateWindowExW(0, L"LiteBrowserBloodWindow", L"LiteBrowser Blood", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, wx, wy, 1280, 820, NULL, NULL, hinst, NULL);
     if (!g_app.hwnd) return 1;
     if (g_app.icon_big) SendMessageW(g_app.hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_app.icon_big);
     if (g_app.icon_sm)  SendMessageW(g_app.hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_app.icon_sm);
@@ -2619,8 +3136,16 @@ int lb_run_browser(uint64_t brain_handle) {
     if (rth) CloseHandle(rth);
     SetTimer(g_app.hwnd, TIMER_TAB_SLEEP, 15000, NULL);
     SetWindowPos(g_app.hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-    ShowWindow(g_app.hwnd, lb_get_flag(g_app.brain, (const uint8_t *)"window_maximized", 16) ? SW_MAXIMIZE : SW_SHOW);
+    ShowWindow(g_app.hwnd, (!g_app.has_startup_pos && lb_get_flag(g_app.brain, (const uint8_t *)"window_maximized", 16)) ? SW_MAXIMIZE : SW_SHOW);
     layout_ui();
+    {
+        wchar_t wn_path[MAX_PATH]; get_appdata_subpath(L"whats_new.txt", wn_path, MAX_PATH);
+        if (GetFileAttributesW(wn_path) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(wn_path);
+            set_toast("Updated to LiteBrowser Blood v" BLOOD_VERSION "!");
+        }
+    }
+    spawn_update_check(FALSE, 4500);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
