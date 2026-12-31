@@ -6231,6 +6231,10 @@ fn brighten(col: COLORREF, delta: u8) -> COLORREF {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("PANIC: {}\n", info);
+        let _ = std::fs::write(AppConfig::data_dir().join("crash.log"), &msg);
+    }));
     cleanup_old_update_binary();
     disable_eco_qos();
     init_app_user_model_id();
@@ -7147,6 +7151,9 @@ unsafe fn draw_text(
     color: COLORREF,
     flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
+    if text.is_empty() {
+        return;
+    }
     let old_f = SelectObject(hdc, font);
     SetTextColor(hdc, color);
     let mut wide: Vec<u16> = text.encode_utf16().collect();
