@@ -1,0 +1,37 @@
+namespace litebrowser_blood.config_tests
+
+test "extract domain handles schemes ports and paths" {
+    assert litebrowser_blood.config.extract_domain("https://Sub.Example.COM:8443/path?a=1") == "sub.example.com"
+    assert litebrowser_blood.config.extract_domain("http://localhost:3000/test") == "localhost"
+    assert litebrowser_blood.config.extract_domain("github.com/anomalyco/blood") == "github.com"
+}
+
+test "resolve omnibox handles urls bangs and search" {
+    let cfg = litebrowser_blood.config.default_config()
+    assert litebrowser_blood.config.resolve_omnibox_input(cfg, "example.com") == "https://example.com"
+    assert litebrowser_blood.config.resolve_omnibox_input(cfg, "!yt rust blood") == "https://www.youtube.com/results?search_query=rust%20blood"
+    assert litebrowser_blood.config.resolve_omnibox_input(cfg, "hello world") == "https://www.google.com/search?q=hello%20world"
+    assert litebrowser_blood.config.resolve_omnibox_input(cfg, "lite://passwords") == "lite://passwords"
+}
+
+test "strip tracking params removes utm and fbclid" {
+    let cleaned = litebrowser_blood.config.strip_tracking_params("https://site.com/p?id=42&utm_source=x&fbclid=abc#top")
+    assert cleaned == "https://site.com/p?id=42#top"
+    let all_removed = litebrowser_blood.config.strip_tracking_params("https://site.com/p?utm_medium=email")
+    assert all_removed == "https://site.com/p"
+}
+
+test "record history deduplicates normalized urls" {
+    let cfg = litebrowser_blood.config.default_config()
+    litebrowser_blood.config.record_history(mut cfg, "Example", "https://example.com/")
+    litebrowser_blood.config.record_history(mut cfg, "Example Again", "https://EXAMPLE.COM")
+    assert cfg.history.len() == 1
+    assert cfg.history[0].visits == 2
+}
+
+test "parse netscape cookies preserves HttpOnly and secure flags" {
+    let sample = "# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1799000000\tSID\tabc123\nexample.com\tFALSE\t/app\tFALSE\t0\tprefs\tdark\n"
+    let tsv = litebrowser_blood.config.parse_netscape_cookies_tsv(sample)
+    assert tsv.contains(".youtube.com\t/\tSID\tabc123\t1\t1\t1799000000")
+    assert tsv.contains("example.com\t/app\tprefs\tdark\t0\t0\t0")
+}

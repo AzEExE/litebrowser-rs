@@ -1,0 +1,462 @@
+namespace litebrowser_blood
+
+extern service WinHost {
+    fn run_browser(brain_handle: u64) -> i32 = "lb_run_browser"
+}
+
+pub struct BrainState {
+    pub cfg: litebrowser_blood.config.AppConfig
+    pub engine: litebrowser_blood.adblock.AdblockEngine
+    pub config_path: str
+}
+
+fn copy_str_to_buf(s: str, mut out: [u8]) -> u32 {
+    let n = std.num.min(s.len(), out.len())
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out[i] = s.byte(i)
+        continue(i + 1)
+    }
+    n.to_u32()
+}
+
+fn bytes_to_str(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "" }
+}
+
+@export("lb_resolve_omnibox")
+pub fn lb_resolve_omnibox(handle: u64, input: [u8], mut out: [u8]) -> u32 {
+    let raw = bytes_to_str(input)
+    let resolved = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        litebrowser_blood.config.resolve_omnibox_input(b.cfg, raw)
+    } ?? litebrowser_blood.config.resolve_omnibox_input(litebrowser_blood.config.default_config(), raw)
+    copy_str_to_buf(resolved, mut out)
+}
+
+@export("lb_should_block")
+pub fn lb_should_block(handle: u64, req_url: [u8], page_url: [u8]) -> i32 {
+    let req = bytes_to_str(req_url)
+    let page = bytes_to_str(page_url)
+    let blocked = std.hot.try_with_box_mut<BrainState, bool>(handle) { mut b =>
+        let page_dom = litebrowser_blood.config.extract_domain(page)
+        if !litebrowser_blood.config.is_adblock_enabled_for_domain(b.cfg, page_dom) {
+            false
+        } else if litebrowser_blood.adblock.should_block_url(b.engine, req, page) {
+            b.cfg.total_blocked += 1
+            true
+        } else {
+            false
+        }
+    } ?? false
+    if blocked { 1 } else { 0 }
+}
+
+@export("lb_prepare_navigation")
+pub fn lb_prepare_navigation(handle: u64, url_bytes: [u8], mut out: [u8]) -> u32 {
+    let url = bytes_to_str(url_bytes)
+    let rewritten = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        let cur = url.clone()
+        let upgraded = if b.cfg.https_only && cur.starts_with("http://") {
+            let dom = litebrowser_blood.config.extract_domain(cur)
+            if dom != "localhost" && dom != "127.0.0.1" {
+                let tail = cur[7..cur.len()].clone()
+                "https://$tail"
+            } else {
+                cur
+            }
+        } else {
+            cur
+        }
+        let cleaned = if b.cfg.strip_tracking_params {
+            litebrowser_blood.config.strip_tracking_params(upgraded)
+        } else {
+            upgraded
+        }
+        if cleaned == url { "" } else { cleaned }
+    } ?? ""
+    if rewritten.is_empty() {
+        return 0
+    }
+    copy_str_to_buf(rewritten, mut out)
+}
+
+@export("lb_is_dark_for_url")
+pub fn lb_is_dark_for_url(handle: u64, url_bytes: [u8]) -> i32 {
+    let dom = litebrowser_blood.config.extract_domain(bytes_to_str(url_bytes))
+    let on = std.hot.try_with_box<BrainState, bool>(handle) { b =>
+        litebrowser_blood.config.is_dark_enabled_for_domain(b.cfg, dom)
+    } ?? true
+    if on { 1 } else { 0 }
+}
+
+@export("lb_toggle_dark_for_url")
+pub fn lb_toggle_dark_for_url(handle: u64, url_bytes: [u8]) -> i32 {
+    let dom = litebrowser_blood.config.extract_domain(bytes_to_str(url_bytes))
+    let on = std.hot.try_with_box_mut<BrainState, bool>(handle) { mut b =>
+        if !dom.is_empty() {
+            let found = false
+            let next: Vec<str> = []
+            for ex in b.cfg.dark_exceptions {
+                if ex == dom {
+                    found = true
+                } else {
+                    next.push(ex.clone())
+                }
+            }
+            if !found {
+                next.push(dom.clone())
+            }
+            b.cfg.dark_exceptions = next
+        }
+        litebrowser_blood.config.is_dark_enabled_for_domain(b.cfg, dom)
+    } ?? true
+    if on { 1 } else { 0 }
+}
+
+@export("lb_is_adblock_for_url")
+pub fn lb_is_adblock_for_url(handle: u64, url_bytes: [u8]) -> i32 {
+    let dom = litebrowser_blood.config.extract_domain(bytes_to_str(url_bytes))
+    let on = std.hot.try_with_box<BrainState, bool>(handle) { b =>
+        litebrowser_blood.config.is_adblock_enabled_for_domain(b.cfg, dom)
+    } ?? true
+    if on { 1 } else { 0 }
+}
+
+@export("lb_toggle_adblock_for_url")
+pub fn lb_toggle_adblock_for_url(handle: u64, url_bytes: [u8]) -> i32 {
+    let dom = litebrowser_blood.config.extract_domain(bytes_to_str(url_bytes))
+    let on = std.hot.try_with_box_mut<BrainState, bool>(handle) { mut b =>
+        if !dom.is_empty() {
+            let found = false
+            let next: Vec<str> = []
+            for ex in b.cfg.adblock_exceptions {
+                if ex == dom {
+                    found = true
+                } else {
+                    next.push(ex.clone())
+                }
+            }
+            if !found {
+                next.push(dom.clone())
+            }
+            b.cfg.adblock_exceptions = next
+        }
+        litebrowser_blood.config.is_adblock_enabled_for_domain(b.cfg, dom)
+    } ?? true
+    if on { 1 } else { 0 }
+}
+
+@export("lb_record_history")
+pub fn lb_record_history(handle: u64, title_bytes: [u8], url_bytes: [u8]) -> i32 {
+    let title = bytes_to_str(title_bytes)
+    let url = bytes_to_str(url_bytes)
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        litebrowser_blood.config.record_history(mut b.cfg, title, url)
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_dark_init_script")
+pub fn lb_dark_init_script(mut out: [u8]) -> u32 {
+    copy_str_to_buf(litebrowser_blood.dark_mode.dark_mode_init_script(), mut out)
+}
+
+@export("lb_get_search_engine_short")
+pub fn lb_get_search_engine_short(handle: u64, mut out: [u8]) -> u32 {
+    let lbl = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        litebrowser_blood.config.current_search_engine(b.cfg).short_label
+    } ?? "G"
+    copy_str_to_buf(lbl, mut out)
+}
+
+@export("lb_cycle_search_engine")
+pub fn lb_cycle_search_engine(handle: u64) -> i32 {
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        let n = b.cfg.search_engines.len()
+        if n > 0 {
+            b.cfg.selected_search_engine = (b.cfg.selected_search_engine + 1) % n
+        }
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_get_total_blocked")
+pub fn lb_get_total_blocked(handle: u64) -> u64 {
+    std.hot.try_with_box<BrainState, u64>(handle) { b =>
+        b.cfg.total_blocked
+    } ?? 0
+}
+
+@export("lb_render_internal_page")
+pub fn lb_render_internal_page(handle: u64, url_bytes: [u8], extra_bytes: [u8], pw_count: u64, mut out: [u8]) -> u32 {
+    let url = bytes_to_str(url_bytes)
+    let extra = bytes_to_str(extra_bytes)
+    let html = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        if url == "lite://settings" {
+            litebrowser_blood.pages.render_settings_html(b.cfg, b.engine.rule_count, b.cfg.total_blocked, pw_count)
+        } else if url == "lite://history" {
+            litebrowser_blood.pages.render_history_html(b.cfg)
+        } else if url == "lite://passwords" {
+            let data = if extra.is_empty() { "[]" } else { extra }
+            litebrowser_blood.pages.render_passwords_html(data)
+        } else if url == "lite://downloads" {
+            let data = if extra.is_empty() { "[]" } else { extra }
+            litebrowser_blood.pages.render_downloads_html(data)
+        } else {
+            litebrowser_blood.pages.render_newtab_html(b.cfg, b.cfg.total_blocked)
+        }
+    } ?? ""
+    copy_str_to_buf(html, mut out)
+}
+
+@export("lb_get_suggest_url")
+pub fn lb_get_suggest_url(handle: u64, query_bytes: [u8], mut out: [u8]) -> u32 {
+    let q = bytes_to_str(query_bytes)
+    let url = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        litebrowser_blood.config.build_suggest_url(b.cfg, q)
+    } ?? ""
+    copy_str_to_buf(url, mut out)
+}
+
+@export("lb_get_search_engine_name")
+pub fn lb_get_search_engine_name(handle: u64, mut out: [u8]) -> u32 {
+    let name = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        litebrowser_blood.config.current_search_engine(b.cfg).name
+    } ?? "Google"
+    copy_str_to_buf(name, mut out)
+}
+
+@export("lb_is_dangerous_download")
+pub fn lb_is_dangerous_download(name_bytes: [u8]) -> i32 {
+    if litebrowser_blood.config.is_dangerous_filename(bytes_to_str(name_bytes)) { 1 } else { 0 }
+}
+
+@export("lb_load_filter_buffer")
+pub fn lb_load_filter_buffer(handle: u64, content_bytes: [u8], is_malware: i32) -> u64 {
+    let text = bytes_to_str(content_bytes)
+    std.hot.try_with_box_mut<BrainState, u64>(handle) { mut b =>
+        litebrowser_blood.adblock.load_filter_text(mut b.engine, text, is_malware != 0)
+        b.engine.rule_count
+    } ?? 0
+}
+
+@export("lb_get_sidebar_width")
+pub fn lb_get_sidebar_width(handle: u64) -> i32 {
+    std.hot.try_with_box<BrainState, i32>(handle) { b =>
+        b.cfg.vertical_sidebar_width
+    } ?? 248
+}
+
+@export("lb_set_sidebar_width")
+pub fn lb_set_sidebar_width(handle: u64, w: i32) -> i32 {
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        b.cfg.vertical_sidebar_width = w
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_toggle_bookmark")
+pub fn lb_toggle_bookmark(handle: u64, title_bytes: [u8], url_bytes: [u8]) -> i32 {
+    let title = bytes_to_str(title_bytes)
+    let url = bytes_to_str(url_bytes)
+    let added = std.hot.try_with_box_mut<BrainState, bool>(handle) { mut b =>
+        litebrowser_blood.config.toggle_bookmark(mut b.cfg, title, url)
+    } ?? false
+    if added { 1 } else { 0 }
+}
+
+@export("lb_is_bookmarked")
+pub fn lb_is_bookmarked(handle: u64, url_bytes: [u8]) -> i32 {
+    let url = bytes_to_str(url_bytes)
+    let ok = std.hot.try_with_box<BrainState, bool>(handle) { b =>
+        litebrowser_blood.config.is_bookmarked(b.cfg, url)
+    } ?? false
+    if ok { 1 } else { 0 }
+}
+
+@export("lb_get_bookmarks_tsv")
+pub fn lb_get_bookmarks_tsv(handle: u64, mut out: [u8]) -> u32 {
+    let tsv = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        let buf = std.bytes.Bytes.new()
+        for bm in b.cfg.bookmarks {
+            buf.push_str("${bm.title}\t${bm.url}\n")
+        }
+        buf.to_str() catch { std.Malformed { .. } => "" }
+    } ?? ""
+    copy_str_to_buf(tsv, mut out)
+}
+
+@export("lb_local_suggestions")
+pub fn lb_local_suggestions(handle: u64, query_bytes: [u8], mut out: [u8]) -> u32 {
+    let q = bytes_to_str(query_bytes)
+    let tsv = std.hot.try_with_box<BrainState, str>(handle) { b =>
+        litebrowser_blood.config.local_suggestions_tsv(b.cfg, q)
+    } ?? ""
+    copy_str_to_buf(tsv, mut out)
+}
+
+@export("lb_parse_netscape_cookies")
+pub fn lb_parse_netscape_cookies(raw_bytes: [u8], mut out: [u8]) -> u32 {
+    let tsv = litebrowser_blood.config.parse_netscape_cookies_tsv(bytes_to_str(raw_bytes))
+    copy_str_to_buf(tsv, mut out)
+}
+
+@export("lb_reader_mode_script")
+pub fn lb_reader_mode_script(mut out: [u8]) -> u32 {
+    copy_str_to_buf(litebrowser_blood.dark_mode.reader_mode_toggle_script(), mut out)
+}
+
+@export("lb_password_capture_script")
+pub fn lb_password_capture_script(mut out: [u8]) -> u32 {
+    copy_str_to_buf(litebrowser_blood.dark_mode.password_capture_script(), mut out)
+}
+
+@export("lb_youtube_adblock_script")
+pub fn lb_youtube_adblock_script(mut out: [u8]) -> u32 {
+    copy_str_to_buf(litebrowser_blood.dark_mode.youtube_adblock_script(), mut out)
+}
+
+@export("lb_get_permission")
+pub fn lb_get_permission(handle: u64, key_bytes: [u8]) -> i32 {
+    let key = bytes_to_str(key_bytes)
+    std.hot.try_with_box<BrainState, i32>(handle) { b =>
+        if b.cfg.site_permissions.lookup(key) is .Some(v) {
+            if v { 1 } else { 0 }
+        } else {
+            -1
+        }
+    } ?? -1
+}
+
+@export("lb_set_permission")
+pub fn lb_set_permission(handle: u64, key_bytes: [u8], allow: i32) -> i32 {
+    let key = bytes_to_str(key_bytes)
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        let _ = b.cfg.site_permissions.insert(move key, allow != 0)
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_clear_permissions")
+pub fn lb_clear_permissions(handle: u64) -> i32 {
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        b.cfg.site_permissions = Map.new()
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_is_malware_url")
+pub fn lb_is_malware_url(handle: u64, url_bytes: [u8]) -> i32 {
+    let url = bytes_to_str(url_bytes)
+    let m = std.hot.try_with_box<BrainState, bool>(handle) { b =>
+        litebrowser_blood.adblock.is_malware_url(b.engine, url)
+    } ?? false
+    if m { 1 } else { 0 }
+}
+
+@export("lb_fuzzy_score")
+pub fn lb_fuzzy_score(query_bytes: [u8], text_bytes: [u8]) -> i64 {
+    litebrowser_blood.fuzzy.fuzzy_score(bytes_to_str(query_bytes), bytes_to_str(text_bytes))
+}
+
+@export("lb_get_ram_ceiling")
+pub fn lb_get_ram_ceiling(handle: u64) -> u64 {
+    std.hot.try_with_box<BrainState, u64>(handle) { b =>
+        b.cfg.low_ram_ceiling_mb
+    } ?? 400
+}
+
+@export("lb_set_search_engine")
+pub fn lb_set_search_engine(handle: u64, idx: u64) -> i32 {
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        if idx < b.cfg.search_engines.len() {
+            b.cfg.selected_search_engine = idx
+        }
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_set_flag")
+pub fn lb_set_flag(handle: u64, key_bytes: [u8], enabled: i32) -> i32 {
+    let key = bytes_to_str(key_bytes)
+    let val = enabled != 0
+    let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        match key {
+            "dark_mode_default" => b.cfg.dark_mode_default = val
+            "adblock_enabled" => b.cfg.adblock_enabled = val
+            "https_only" => b.cfg.https_only = val
+            "strip_tracking_params" => b.cfg.strip_tracking_params = val
+            "auto_pip" => b.cfg.auto_pip = val
+            "vertical_tabs" => b.cfg.vertical_tabs = val
+            "suppress_vertical_tabs_suggestion" => b.cfg.suppress_vertical_tabs_suggestion = val
+            "window_maximized" => b.cfg.window_maximized = val
+            "show_bookmarks_bar" => b.cfg.show_bookmarks_bar = val
+            "low_ram_mode" => b.cfg.low_ram_mode = val
+            _ => ()
+        }
+        1
+    } ?? 0
+    1
+}
+
+@export("lb_get_flag")
+pub fn lb_get_flag(handle: u64, key_bytes: [u8]) -> i32 {
+    let key = bytes_to_str(key_bytes)
+    let val = std.hot.try_with_box<BrainState, bool>(handle) { b =>
+        match key {
+            "dark_mode_default" => b.cfg.dark_mode_default
+            "adblock_enabled" => b.cfg.adblock_enabled
+            "https_only" => b.cfg.https_only
+            "strip_tracking_params" => b.cfg.strip_tracking_params
+            "auto_pip" => b.cfg.auto_pip
+            "vertical_tabs" => b.cfg.vertical_tabs
+            "suppress_vertical_tabs_suggestion" => b.cfg.suppress_vertical_tabs_suggestion
+            "window_maximized" => b.cfg.window_maximized
+            "show_bookmarks_bar" => b.cfg.show_bookmarks_bar
+            "low_ram_mode" => b.cfg.low_ram_mode
+            _ => false
+        }
+    } ?? false
+    if val { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, WinHost } {
+        let appdata = std.sys.Env.var("APPDATA") ?? "."
+        let base_dir = "$appdata\\LiteBrowserBlood"
+        let _ = std.sys.Fs.make_dir_all(base_dir) catch { _ => () }
+        let config_path = "$base_dir\\config.json"
+
+        let cfg = litebrowser_blood.config.load_config(config_path)
+        let engine = litebrowser_blood.adblock.new_engine()
+
+        let state = BrainState {
+            cfg: cfg
+            engine: engine
+            config_path: config_path.clone()
+        }
+        let handle = match std.hot.try_box_new(move state) {
+            .Ok(h) => h
+            .Err(_) => return 1
+        }
+
+        let rc = WinHost.run_browser(handle)
+
+        let saved = std.hot.try_with_box<BrainState, litebrowser_blood.config.AppConfig>(handle) { b =>
+            b.cfg.clone()
+        }
+        if saved is .Some(c) {
+            litebrowser_blood.config.save_config(config_path, c)
+        }
+        let _ = std.hot.try_box_drop<BrainState>(handle)
+        if rc == 0 { 0 } else { 1 }
+    }
+}

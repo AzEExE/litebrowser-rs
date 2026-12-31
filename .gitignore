@@ -1,0 +1,9 @@
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.zip
+.blood/
+blood_db/

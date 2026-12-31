@@ -1,0 +1,41 @@
+LiteBrowser RS Source-Available License (No AI Training)
+
+Copyright (c) 2026 alsapbax (AzEExE)
+
+1. Grant of License (Human Use)
+Permission is hereby granted, free of charge, to any human individual or
+organization obtaining a copy of this software, source code, assets, and
+associated documentation files (the "Software"), to use, copy, modify, merge,
+publish, and distribute copies of the Software, subject to the conditions and
+restrictions set forth below.
+
+2. Conditions
+The above copyright notice, this license notice, and the AI Training
+Prohibition in Section 3 shall be included in all copies or substantial
+portions of the Software.
+
+3. Strict Prohibition on Artificial Intelligence & Machine Learning Training
+Notwithstanding anything else in this License, NO permission or license is
+granted to use the Software—in whole or in part, directly or indirectly,
+whether in source, binary, or documentation form—for any of the following
+purposes without the express prior written consent of the copyright holder:
+
+  (a) Training, pre-training, fine-tuning, distilling, aligning, or updating
+      any artificial intelligence (AI), machine learning (ML), deep learning,
+      neural network, foundation model, or large language model (LLM);
+  (b) Building, curating, augmenting, or distributing datasets, corpora, or
+      embeddings intended for AI/ML model training or evaluation;
+  (c) Automated scraping, crawling, harvesting, or indexing of this repository
+      or its contents for AI/ML ingestion or training pipelines.
+
+Any violation of Section 3 automatically terminates all rights granted under
+this License.
+
+4. Disclaimer of Warranty & Limitation of Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,36 @@
+Package {
+    name: "litebrowser_blood"
+    version: "0.1.0"
+    entry: "litebrowser_blood.main"
+    src: "src"
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "LiteBrowser Blood"
+        description: "Experimental Low-RAM Windows 11 browser built in Blood + WebView2"
+        company: "LiteBrowser"
+        copyright: "LiteBrowser Experimental Blood Build"
+    }
+    ffi: Ffi {
+        symbols: ["lb_*"]
+        windows: Link {
+            c_sources: ["native/win_host.c"]
+            libs: [
+                "user32",
+                "gdi32",
+                "dwmapi",
+                "ole32",
+                "oleaut32",
+                "propsys",
+                "shell32",
+                "advapi32",
+                "crypt32",
+                "psapi",
+                "winhttp",
+                "comctl32",
+                "comdlg32",
+                "shlwapi"
+            ]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

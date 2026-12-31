@@ -1,0 +1,182 @@
+namespace litebrowser_blood.dark_mode
+
+pub fn dark_mode_init_script() -> str {
+    """
+(function(){
+  if (window !== window.top || window.__lbDarkInit) return;
+  window.__lbDarkInit = true;
+  const ID = '__lb-smart-dark';
+  const CSS = `
+    html { filter: invert(0.92) hue-rotate(180deg) !important; background: #111 !important; }
+    img, video, canvas, iframe, embed, object, svg image, [style*="background-image"] {
+      filter: invert(1) hue-rotate(180deg) !important;
+    }
+  `;
+  function isAlreadyDark() {
+    try {
+      const cs = getComputedStyle(document.documentElement);
+      if (cs.colorScheme && cs.colorScheme.includes('dark')) return true;
+      const bg = getComputedStyle(document.body || document.documentElement).backgroundColor;
+      const m = bg && bg.match(/\\d+/g);
+      if (m && m.length >= 3) {
+        const lum = 0.2126 * +m[0] + 0.7152 * +m[1] + 0.0722 * +m[2];
+        if (lum < 90 && (+m[3] === undefined || +m[3] !== 0)) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+  window.__lbSetDark = function(enabled) {
+    const cur = document.getElementById(ID);
+    if (!enabled) {
+      if (cur) cur.remove();
+      return;
+    }
+    if (isAlreadyDark()) {
+      if (cur) cur.remove();
+      return;
+    }
+    if (!cur) {
+      const st = document.createElement('style');
+      st.id = ID;
+      st.textContent = CSS;
+      (document.head || document.documentElement).appendChild(st);
+    }
+  };
+})();
+"""
+}
+
+pub fn set_dark_mode_script(enabled: bool) -> str {
+    if enabled {
+        "if (window.__lbSetDark) window.__lbSetDark(true);"
+    } else {
+        "if (window.__lbSetDark) window.__lbSetDark(false);"
+    }
+}
+
+pub fn reader_mode_toggle_script() -> str {
+    """
+(function(){
+  const ID = '__lb-reader-overlay';
+  const ex = document.getElementById(ID);
+  if (ex) { ex.remove(); return; }
+  const root = document.querySelector('article, main, [role="main"]') || document.body;
+  const blocks = [];
+  root.querySelectorAll('h1,h2,h3,p,blockquote,pre,li').forEach(el => {
+    const t = (el.innerText || '').trim();
+    if (t.length > 24 || el.tagName.startsWith('H')) {
+      blocks.push('<' + el.tagName.toLowerCase() + '>' + t.replace(/</g,'&lt;') + '</' + el.tagName.toLowerCase() + '>');
+    }
+  });
+  const ov = document.createElement('div');
+  ov.id = ID;
+  ov.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#121015;color:#ece8ec;overflow:auto;padding:48px 24px;font-family:Georgia,"Segoe UI",serif;line-height:1.75;font-size:18px;';
+  ov.innerHTML = '<div style="max-width:720px;margin:0 auto"><button onclick="document.getElementById(\\'__lb-reader-overlay\\').remove()" style="float:right;background:#c81b32;color:#fff;border:none;border-radius:8px;padding:6px 14px;cursor:pointer;font-family:sans-serif;font-size:13px">Exit Reader</button><h1 style="margin-bottom:20px;color:#fff">' + (document.title || 'Reader Mode').replace(/</g,'&lt;') + '</h1>' + (blocks.join('') || '<p>No readable article content detected on this page.</p>') + '</div>';
+  document.documentElement.appendChild(ov);
+})();
+"""
+}
+
+pub fn password_capture_script() -> str {
+    """
+(function(){
+  if (window !== window.top || window.__lbPwHook || location.protocol !== 'https:') return;
+  window.__lbPwHook = true;
+  document.addEventListener('submit', function(e) {
+    try {
+      const f = e.target;
+      if (!f || !f.querySelector) return;
+      const pw = f.querySelector('input[type="password"]');
+      if (!pw || !pw.value) return;
+      const usr = f.querySelector('input[type="email"],input[type="text"],input[name*="user"],input[name*="login"]');
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(JSON.stringify({
+          type: 'save_captured_password',
+          url: location.href,
+          title: document.title || location.hostname,
+          username: usr ? usr.value : '',
+          password: pw.value
+        }));
+      }
+    } catch (_) {}
+  }, true);
+})();
+"""
+}
+
+pub fn youtube_adblock_script() -> str {
+    """
+(function(){
+  if (window !== window.top || !/(^|\\.)youtube\\.com$/i.test(location.hostname)) return;
+  if (window.__lbYtAdblock) return;
+  window.__lbYtAdblock = true;
+
+  // 1. Cosmetic CSS: hide homepage, feed, sidebar, and overlay ad containers
+  const st = document.createElement('style');
+  st.id = '__lb-yt-adblock';
+  st.textContent = `
+    ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer,
+    ytd-promoted-sparkles-web-renderer, ytd-promoted-video-renderer, ytd-display-ad-renderer,
+    ytd-player-legacy-desktop-watch-ads-renderer, ytd-companion-slot-renderer,
+    ytd-action-companion-ad-renderer, ytd-statement-banner-renderer,
+    #masthead-ad, #player-ads, .ytd-merch-shelf-renderer,
+    .ytp-ad-overlay-container, .ytp-ad-text-overlay, .ytp-ad-message-container,
+    tp-yt-paper-dialog:has(ytd-enforcement-message-view-model) {
+      display: none !important;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(st);
+
+  // 2. Strip adPlacements / playerAds / adSlots from /youtubei/v1/player responses
+  const origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = async function(input, init) {
+      const resp = await origFetch.apply(this, arguments);
+      try {
+        const u = typeof input === 'string' ? input : (input && input.url) || '';
+        if (u.includes('/youtubei/v1/player') || u.includes('/youtubei/v1/next')) {
+          const clone = resp.clone();
+          const data = await clone.json();
+          if (data && (data.adPlacements || data.playerAds || data.adSlots)) {
+            delete data.adPlacements;
+            delete data.playerAds;
+            delete data.adSlots;
+            return new Response(JSON.stringify(data), {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: resp.headers
+            });
+          }
+        }
+      } catch (_) {}
+      return resp;
+    };
+  }
+
+  // 3. Instant fallback: skip/fast-forward any pre-roll or mid-roll video ad in <50ms
+  const skipAd = () => {
+    try {
+      const player = document.querySelector('#movie_player');
+      if (!player) return;
+      const isAd = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+      if (isAd) {
+        const v = player.querySelector('video');
+        if (v) {
+          v.muted = true;
+          if (isFinite(v.duration) && v.duration > 0) v.currentTime = v.duration;
+        }
+        const btn = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, .ytp-ad-overlay-close-button');
+        if (btn) btn.click();
+      }
+    } catch (_) {}
+  };
+  const mo = new MutationObserver(skipAd);
+  const attach = () => {
+    if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    else setTimeout(attach, 100);
+  };
+  attach();
+  setInterval(skipAd, 400);
+})();
+"""
+}

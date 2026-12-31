@@ -1,0 +1,33 @@
+namespace litebrowser_blood.adblock_tests
+
+test "blocks known ad and tracker subdomains" {
+    let eng = litebrowser_blood.adblock.new_engine()
+    assert litebrowser_blood.adblock.should_block_url(eng, "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://news.example.com/")
+    assert litebrowser_blood.adblock.should_block_url(eng, "https://stats.g.doubleclick.net/r/collect", "https://news.example.com/")
+    assert !litebrowser_blood.adblock.should_block_url(eng, "https://news.example.com/assets/app.js", "https://news.example.com/")
+}
+
+test "parses easylist and hosts filter rules" {
+    let eng = litebrowser_blood.adblock.new_engine()
+    let rules = "! comment\n||tracker.badsite.test^\n0.0.0.0 phishing.evil.test\n"
+    litebrowser_blood.adblock.load_filter_text(mut eng, rules, false)
+    assert litebrowser_blood.adblock.should_block_url(eng, "https://cdn.tracker.badsite.test/x.js", "https://good.test/")
+    assert litebrowser_blood.adblock.should_block_url(eng, "https://phishing.evil.test/login", "https://good.test/")
+}
+
+test "fuzzy matcher scores prefix substring and subsequence" {
+    let s_prefix = litebrowser_blood.fuzzy.fuzzy_score("yt", "YouTube")
+    let s_subseq = litebrowser_blood.fuzzy.fuzzy_score("gh lb", "GitHub - LiteBrowser Blood")
+    let s_miss = litebrowser_blood.fuzzy.fuzzy_score("zzz", "GitHub - LiteBrowser Blood")
+    assert s_prefix > 0
+    assert s_subseq > 0
+    assert s_miss == 0
+}
+
+test "bloom filter has zero false negatives across generated domains" (seed: u64, mut random: std.Tape) {
+    let eng = litebrowser_blood.adblock.new_engine()
+    let n = random.pick(9999)
+    let dom = "ad$n.example-test.invalid"
+    litebrowser_blood.adblock.load_filter_text(mut eng, "||$dom^\n", false)
+    assert litebrowser_blood.adblock.should_block_url(eng, "https://sub.$dom/script.js", "https://site.test/")
+}

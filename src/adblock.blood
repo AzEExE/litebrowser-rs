@@ -1,0 +1,346 @@
+namespace litebrowser_blood.adblock
+
+pub struct AdblockEngine {
+    pub bloom: Vec<u64>
+    pub blocked_hashes: Set<u64>
+    pub malware_hashes: Set<u64>
+    pub url_patterns: Vec<str>
+    pub rule_count: u64
+}
+
+// Compact 64 KB (524,288-bit) 3-hash Bloom filter for O(1) nanosecond domain pre-rejection
+const BLOOM_WORDS: u64 = 8192
+const BLOOM_BITS: u64 = 524288
+
+@overflow(wrap)
+fn fnv1a_seeded(s: str, seed: u64) -> u64 {
+    let h: u64 = 14695981039346656037 ^ seed
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            return h
+        }
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211
+        continue(i + 1)
+    }
+}
+
+fn bloom_insert(mut bloom: Vec<u64>, host: str) {
+    let h1 = fnv1a_seeded(host, 0) % BLOOM_BITS
+    let h2 = fnv1a_seeded(host, 0x9E3779B97F4A7C15) % BLOOM_BITS
+    let h3 = fnv1a_seeded(host, 0xBF58476D1CE4E5B9) % BLOOM_BITS
+    let w1 = h1 / 64
+    let w2 = h2 / 64
+    let w3 = h3 / 64
+    bloom[w1] = bloom[w1] | (1 << (h1 % 64))
+    bloom[w2] = bloom[w2] | (1 << (h2 % 64))
+    bloom[w3] = bloom[w3] | (1 << (h3 % 64))
+}
+
+fn bloom_maybe_contains(bloom: Vec<u64>, host: str) -> bool {
+    let h1 = fnv1a_seeded(host, 0) % BLOOM_BITS
+    if (bloom[h1 / 64] & (1 << (h1 % 64))) == 0 {
+        return false
+    }
+    let h2 = fnv1a_seeded(host, 0x9E3779B97F4A7C15) % BLOOM_BITS
+    if (bloom[h2 / 64] & (1 << (h2 % 64))) == 0 {
+        return false
+    }
+    let h3 = fnv1a_seeded(host, 0xBF58476D1CE4E5B9) % BLOOM_BITS
+    (bloom[h3 / 64] & (1 << (h3 % 64))) != 0
+}
+
+pub fn new_engine() -> AdblockEngine {
+    let hashes: Set<u64> = Set.new()
+    let built_in: Vec<str> = [
+        // Major ad networks
+        "doubleclick.net"
+        "googlesyndication.com"
+        "googleadservices.com"
+        "adservice.google.com"
+        "pagead2.googlesyndication.com"
+        "tpc.googlesyndication.com"
+        "amazon-adsystem.com"
+        "aax.amazon-adsystem.com"
+        "ads.yahoo.com"
+        "adnxs.com"
+        "rubiconproject.com"
+        "pubmatic.com"
+        "openx.net"
+        "criteo.com"
+        "criteo.net"
+        "taboola.com"
+        "outbrain.com"
+        "adroll.com"
+        "media.net"
+        "casalemedia.com"
+        "indexww.com"
+        "smartadserver.com"
+        "yieldmo.com"
+        "sharethrough.com"
+        "triplelift.com"
+        "33across.com"
+        "bidswitch.net"
+        "lijit.com"
+        "sovrn.com"
+        "revcontent.com"
+        "mgid.com"
+        "propellerads.com"
+        "popads.net"
+        "popcash.net"
+        "exoclick.com"
+        "juicyads.com"
+        "trafficjunky.net"
+        "moatads.com"
+        "adsafeprotected.com"
+        "doubleverify.com"
+        // Trackers & analytics
+        "google-analytics.com"
+        "googletagmanager.com"
+        "analytics.google.com"
+        "stats.g.doubleclick.net"
+        "connect.facebook.net"
+        "pixel.facebook.com"
+        "an.facebook.com"
+        "analytics.tiktok.com"
+        "ads.tiktok.com"
+        "tr.snapchat.com"
+        "sc-static.net"
+        "ads-twitter.com"
+        "static.ads-twitter.com"
+        "analytics.twitter.com"
+        "bat.bing.com"
+        "clarity.ms"
+        "hotjar.com"
+        "hotjar.io"
+        "mixpanel.com"
+        "segment.io"
+        "segment.com"
+        "amplitude.com"
+        "fullstory.com"
+        "heap.io"
+        "heapanalytics.com"
+        "mouseflow.com"
+        "crazyegg.com"
+        "kissmetrics.com"
+        "scorecardresearch.com"
+        "quantserve.com"
+        "comscore.com"
+        "chartbeat.com"
+        "chartbeat.net"
+        "newrelic.com"
+        "nr-data.net"
+        "bam.nr-data.net"
+        "sentry.io"
+        "bugsnag.com"
+        "rollbar.com"
+        "mc.yandex.ru"
+        "an.yandex.ru"
+        "ads.linkedin.com"
+        "px.ads.linkedin.com"
+        "ads.pinterest.com"
+        "ct.pinterest.com"
+        "events.reddit.com"
+        "alb.reddit.com"
+        "ad.doubleclick.net"
+        "securepubads.g.doubleclick.net"
+        "fundingchoicesmessages.google.com"
+        "adclick.g.doubleclick.net"
+        "imasdk.googleapis.com"
+        "ads.youtube.com"
+        "log.pinterest.com"
+        "trk.pinterest.com"
+        "metrics.icloud.com"
+        "browser.sentry-cdn.com"
+        "js-agent.newrelic.com"
+        "cdn.cookielaw.org"
+        "geolocation.onetrust.com"
+        "consent.cookiebot.com"
+        "ad.turn.com"
+        "tapad.com"
+        "bluekai.com"
+        "demdex.net"
+        "omtrdc.net"
+        "everesttech.net"
+        "krxd.net"
+        "rlcdn.com"
+        "exelator.com"
+        "eyeota.net"
+        "mathtag.com"
+        "rfihub.com"
+        "simpli.fi"
+        "serving-sys.com"
+        "flashtalking.com"
+        "zemanta.com"
+        "teads.tv"
+        "spotxchange.com"
+        "springserve.com"
+        "stickyadstv.com"
+        "innovid.com"
+        "cedexis.com"
+        "branch.io"
+        "app.link"
+        "appsflyer.com"
+        "adjust.com"
+        "kochava.com"
+        "singular.net"
+        "braze.com"
+        "onesignal.com"
+        "pushengage.com"
+    ]
+    let bloom: Vec<u64> = Vec.filled(BLOOM_WORDS, 0)
+    for d in built_in {
+        bloom_insert(mut bloom, d)
+        let _ = hashes.insert(fnv1a_seeded(d, 0xA0761D6478BD642F))
+    }
+
+    let patterns: Vec<str> = [
+        "/pagead/"
+        "/ads/js/"
+        "/adserver/"
+        "/adservice/"
+        "/banner_ad"
+        "/popunder"
+        "/pixel.gif"
+        "/telemetry/"
+        "googlesyndication.com/pagead"
+        "doubleclick.net/gampad"
+        "youtube.com/api/stats/ads"
+        "youtube.com/pagead/"
+        "youtube.com/ptracking"
+        "youtube.com/get_midroll_"
+        "youtube.com/pcs/activeview"
+        "youtube.com/youtubei/v1/log_event"
+        "youtube.com/api/stats/atr"
+        "googlevideo.com/ptracking"
+        "&adformat="
+        "&oad="
+        "/adsense/"
+        "/prebid"
+        "/hb-wrapper"
+        "ad_status.js"
+        "/advert/"
+        "/adverts/"
+    ]
+
+    let count = hashes.len() + patterns.len()
+    AdblockEngine {
+        bloom: bloom
+        blocked_hashes: hashes
+        malware_hashes: Set.new()
+        url_patterns: patterns
+        rule_count: count
+    }
+}
+
+fn insert_domain_rule(mut engine: AdblockEngine, dom: str, is_malware: bool) {
+    if !dom.contains(".") || dom.contains("*") || dom.contains("/") || dom == "localhost" {
+        return
+    }
+    bloom_insert(mut engine.bloom, dom)
+    let dh = fnv1a_seeded(dom, 0xA0761D6478BD642F)
+    if is_malware {
+        let _ = engine.malware_hashes.insert(dh)
+    } else {
+        let _ = engine.blocked_hashes.insert(dh)
+    }
+}
+
+/// Parses Adblock Plus / EasyList / HaGeZi / hosts-format filter text into the engine.
+pub fn load_filter_text(mut engine: AdblockEngine, content: str, is_malware: bool) {
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("!") || line.starts_with("#") || line.starts_with("[") {
+            continue
+        }
+        // Adblock domain rule: ||example.com^
+        if line.starts_with("||") {
+            let rest = line[2..line.len()].clone()
+            let end = find_rule_domain_end(rest)
+            if end > 2 {
+                let dom_part = rest[0..end].clone()
+                let dom = std.text.ascii_lower_str(dom_part)
+                insert_domain_rule(mut engine, dom, is_malware)
+            }
+            continue
+        }
+        // Hosts file format: 0.0.0.0 bad.domain or 127.0.0.1 bad.domain
+        if line.starts_with("0.0.0.0 ") || line.starts_with("127.0.0.1 ") {
+            let sp = try { line.find(" ")? } catch { NotFound => 0 }
+            if sp > 0 {
+                let host_part = line[sp + 1..line.len()].trim().clone()
+                let host = std.text.ascii_lower_str(host_part)
+                insert_domain_rule(mut engine, host, is_malware)
+            }
+        }
+    }
+    engine.rule_count = engine.blocked_hashes.len() + engine.malware_hashes.len() + engine.url_patterns.len()
+}
+
+fn find_rule_domain_end(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            return n
+        }
+        let b = s.byte(i)
+        if b == 94 || b == 47 || b == 36 || b == 42 || b == 63 {
+            // '^' '/' '$' '*' '?'
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+fn matches_domain_set_bloom(bloom: Vec<u64>, set: Set<u64>, host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    if bloom_maybe_contains(bloom, host) && set.contains(fnv1a_seeded(host, 0xA0761D6478BD642F)) {
+        return true
+    }
+    // Walk parent subdomains: a.b.doubleclick.net -> b.doubleclick.net -> doubleclick.net
+    loop (pos: u64 = 0) {
+        let dot = try {
+            host.find_from(".", pos)?
+        } catch {
+            NotFound => return false
+        }
+        let next = dot + 1
+        if next >= host.len() {
+            return false
+        }
+        let parent = host[next..host.len()].clone()
+        if bloom_maybe_contains(bloom, parent) && set.contains(fnv1a_seeded(parent, 0xA0761D6478BD642F)) {
+            return true
+        }
+        continue(next)
+    }
+}
+
+pub fn is_malware_url(engine: AdblockEngine, url: str) -> bool {
+    let host = litebrowser_blood.config.extract_domain(url)
+    matches_domain_set_bloom(engine.bloom, engine.malware_hashes, host)
+}
+
+pub fn should_block_url(engine: AdblockEngine, req_url: str, page_url: str) -> bool {
+    let host = litebrowser_blood.config.extract_domain(req_url)
+    if host.is_empty() {
+        return false
+    }
+    if matches_domain_set_bloom(engine.bloom, engine.malware_hashes, host) {
+        return true
+    }
+    let page_host = litebrowser_blood.config.extract_domain(page_url)
+    // Never block first-party document root host unless pattern matches
+    if host != page_host && matches_domain_set_bloom(engine.bloom, engine.blocked_hashes, host) {
+        return true
+    }
+    let low = std.text.ascii_lower_str(req_url)
+    for pat in engine.url_patterns {
+        if low.contains(pat) {
+            return true
+        }
+    }
+    false
+}

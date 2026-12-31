@@ -1,0 +1,81 @@
+namespace litebrowser_blood.fuzzy
+
+/// Zero-allocation scored fuzzy subsequence matcher for Omnibox & Command Palette.
+/// Returns > 0 if all query characters appear in order inside `text`, else 0.
+pub fn fuzzy_score(query: str, text: str) -> i64 {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return 1
+    }
+    let t = std.text.ascii_lower_str(text)
+    let qn = q.len()
+    let tn = t.len()
+    if qn > tn {
+        return 0
+    }
+    // Exact prefix bonus
+    if t.starts_with(q) {
+        return 1000 + (qn.to_i64() * 20) - (tn.to_i64() - qn.to_i64())
+    }
+    // Substring match bonus
+    let sub_pos = try {
+        t.find(q)?
+    } catch {
+        NotFound => tn + 1
+    }
+    if sub_pos <= tn {
+        let boundary_bonus: i64 = if sub_pos == 0 {
+            120
+        } else {
+            let prev = t.byte(sub_pos - 1)
+            if prev == 32 || prev == 47 || prev == 45 || prev == 95 || prev == 46 { 80 } else { 0 }
+        }
+        return 500 + boundary_bonus + (qn.to_i64() * 12) - sub_pos.to_i64()
+    }
+    // Subsequence fuzzy scoring (e.g. "gh lb" -> "GitHub - LiteBrowser")
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let score: i64 = 10
+    let streak: i64 = 0
+    loop (step: u64 = 0) {
+        if qi >= qn || ti >= tn {
+            break
+        }
+        let qb = q.byte(qi)
+        if qb == 32 {
+            // Treat space in query as flexible token separator
+            qi += 1
+            streak = 0
+            continue(step + 1)
+        }
+        if t.byte(ti) == qb {
+            streak += 1
+            score += 10 + (streak * 6)
+            if ti == 0 {
+                score += 25
+            } else {
+                let prev = t.byte(ti - 1)
+                if prev == 32 || prev == 47 || prev == 45 || prev == 95 || prev == 46 {
+                    score += 20
+                }
+            }
+            qi += 1
+        } else {
+            streak = 0
+        }
+        ti += 1
+        continue(step + 1)
+    }
+    // Skip trailing spaces in query
+    loop (k: u64 = 0) {
+        if qi < qn && q.byte(qi) == 32 {
+            qi += 1
+            continue(k + 1)
+        }
+        break
+    }
+    if qi < qn {
+        return 0
+    }
+    score
+}

@@ -1,0 +1,513 @@
+namespace litebrowser_blood.config
+
+@derive(std.Json, Eq, Show)
+pub struct Bookmark {
+    pub title: str
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub title: str
+    pub url: str
+    pub visits: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchEngine {
+    pub name: str
+    pub short_label: str
+    pub url_template: str
+}
+
+@derive(std.Json, Show)
+pub struct AppConfig {
+    pub dark_mode_default: bool = true
+    pub adblock_enabled: bool = true
+    pub https_only: bool = true
+    pub strip_tracking_params: bool = true
+    pub auto_pip: bool = true
+    pub vertical_tabs: bool = false
+    pub vertical_sidebar_width: i32 = 248
+    pub suppress_vertical_tabs_suggestion: bool = false
+    pub window_maximized: bool = false
+    pub window_x: i32 = -2147483648
+    pub window_y: i32 = -2147483648
+    pub window_w: i32 = 1280
+    pub window_h: i32 = 820
+    pub low_ram_mode: bool = true
+    pub low_ram_ceiling_mb: u64 = 400
+    pub show_bookmarks_bar: bool = false
+    pub soft_sleep_mins: u64 = 5
+    pub hard_discard_mins: u64 = 20
+    pub selected_search_engine: u64 = 0
+    pub total_blocked: u64 = 0
+    pub dark_exceptions: Vec<str> = []
+    pub adblock_exceptions: Vec<str> = []
+    pub site_permissions: Map<str, bool> = Map.new()
+    pub bookmarks: Vec<Bookmark> = []
+    pub history: Vec<HistoryEntry> = []
+    pub search_engines: Vec<SearchEngine> = []
+}
+
+pub fn default_search_engines() -> Vec<SearchEngine> {
+    [
+        SearchEngine {
+            name: "Google"
+            short_label: "G"
+            url_template: "https://www.google.com/search?q={query}"
+        }
+        SearchEngine {
+            name: "DuckDuckGo"
+            short_label: "DDG"
+            url_template: "https://duckduckgo.com/?q={query}"
+        }
+        SearchEngine {
+            name: "Brave Search"
+            short_label: "B"
+            url_template: "https://search.brave.com/search?q={query}"
+        }
+        SearchEngine {
+            name: "YouTube"
+            short_label: "YT"
+            url_template: "https://www.youtube.com/results?search_query={query}"
+        }
+        SearchEngine {
+            name: "Wikipedia"
+            short_label: "W"
+            url_template: "https://en.wikipedia.org/w/index.php?search={query}"
+        }
+    ]
+}
+
+pub fn default_bookmarks() -> Vec<Bookmark> {
+    [
+        Bookmark { title: "GitHub", url: "https://github.com" }
+        Bookmark { title: "YouTube", url: "https://www.youtube.com" }
+        Bookmark { title: "Google", url: "https://www.google.com" }
+        Bookmark { title: "DuckDuckGo", url: "https://duckduckgo.com" }
+    ]
+}
+
+pub fn default_config() -> AppConfig {
+    AppConfig {
+        bookmarks: default_bookmarks()
+        search_engines: default_search_engines()
+    }
+}
+
+pub fn current_search_engine(cfg: AppConfig) -> SearchEngine {
+    let idx = cfg.selected_search_engine
+    if idx < cfg.search_engines.len() {
+        if cfg.search_engines.get_cloned(idx) is .Some(se) {
+            return se
+        }
+    }
+    SearchEngine {
+        name: "Google"
+        short_label: "G"
+        url_template: "https://www.google.com/search?q={query}"
+    }
+}
+
+pub fn extract_domain(url: str) -> str {
+    let trimmed = url.trim().clone()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let after_scheme = try {
+        let pos = trimmed.find("://")?
+        trimmed[pos + 3..trimmed.len()].clone()
+    } catch {
+        NotFound => trimmed.clone()
+    }
+    let end = find_host_end(after_scheme)
+    let host_port = after_scheme[0..end].clone()
+    let host_only = try {
+        let at = host_port.find("@")?
+        host_port[at + 1..host_port.len()].clone()
+    } catch {
+        NotFound => host_port.clone()
+    }
+    let bare = try {
+        let colon = host_only.find(":")?
+        host_only[0..colon].clone()
+    } catch {
+        NotFound => host_only.clone()
+    }
+    std.text.ascii_lower_str(bare)
+}
+
+fn find_host_end(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            return n
+        }
+        let b = s.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            // '/' '?' '#'
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn normalize_url_key(url: str) -> str {
+    let lower = std.text.ascii_lower_str(url.trim())
+    let n = lower.len()
+    if n > 1 && lower.byte(n - 1) == 47 {
+        return lower[0..n - 1].clone()
+    }
+    lower
+}
+
+pub fn url_encode(input: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(input.len() * 2)
+    let n = input.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = input.byte(i)
+        let is_unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+            || b == 46
+            || b == 126
+        if is_unreserved {
+            out.push_byte(b)
+        } else if b == 32 {
+            out.push_str("%20")
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+        continue(i + 1)
+    }
+    out.to_str() catch { std.Malformed { .. } => input.clone() }
+}
+
+pub fn resolve_omnibox_input(cfg: AppConfig, raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "lite://newtab"
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with("lite://")
+        || trimmed.starts_with("about:")
+        || trimmed.starts_with("edge://")
+    {
+        return trimmed.clone()
+    }
+    // !bang shortcuts
+    if trimmed.starts_with("!") {
+        let sp = try {
+            trimmed.find(" ")?
+        } catch {
+            NotFound => 0
+        }
+        if sp > 1 {
+            let bang_slice = trimmed[0..sp].clone()
+            let bang = std.text.ascii_lower_str(bang_slice)
+            let rest = trimmed[sp + 1..trimmed.len()].trim().clone()
+            let q = url_encode(rest)
+            let tpl = match bang {
+                "!g" => "https://www.google.com/search?q={query}"
+                "!yt" => "https://www.youtube.com/results?search_query={query}"
+                "!gh" => "https://github.com/search?q={query}"
+                "!w" => "https://en.wikipedia.org/w/index.php?search={query}"
+                "!ddg" => "https://duckduckgo.com/?q={query}"
+                "!b" => "https://search.brave.com/search?q={query}"
+                "!sp" => "https://www.startpage.com/do/search?q={query}"
+                "!r" => "https://www.reddit.com/search/?q={query}"
+                _ => ""
+            }
+            if !tpl.is_empty() {
+                return tpl.replace("{query}", q)
+            }
+        }
+    }
+    let has_space = trimmed.contains(" ")
+    let looks_like_url = !has_space
+        && (trimmed.starts_with("localhost")
+            || trimmed.starts_with("127.0.0.1")
+            || trimmed.contains("."))
+    if looks_like_url {
+        return "https://$trimmed"
+    }
+    let se = current_search_engine(cfg)
+    let encoded = url_encode(trimmed)
+    se.url_template.replace("{query}", encoded)
+}
+
+pub fn strip_tracking_params(url: str) -> str {
+    let qpos = try {
+        url.find("?")?
+    } catch {
+        NotFound => return url.clone()
+    }
+    let base = url[0..qpos].clone()
+    let rest = url[qpos + 1..url.len()].clone()
+    let fpos = try {
+        rest.find("#")?
+    } catch {
+        NotFound => rest.len()
+    }
+    let query = rest[0..fpos].clone()
+    let frag = rest[fpos..rest.len()].clone()
+    let parts = query.split("&")
+    let kept: Vec<str> = []
+    let removed = false
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let eq = try {
+            part.find("=")?
+        } catch {
+            NotFound => part.len()
+        }
+        let key_part = part[0..eq].clone()
+        let k = std.text.ascii_lower_str(key_part)
+        let is_tracker = k.starts_with("utm_")
+            || k == "fbclid"
+            || k == "gclid"
+            || k == "yclid"
+            || k == "msclkid"
+            || k == "si"
+            || k == "mc_cid"
+            || k == "mc_eid"
+            || k == "ref_src"
+            || k == "igshid"
+        if is_tracker {
+            removed = true
+        } else {
+            kept.push(part.clone())
+        }
+    }
+    if !removed {
+        return url.clone()
+    }
+    if kept.is_empty() {
+        return "$base$frag"
+    }
+    let joined = std.text.join(kept, "&")
+    "$base?$joined$frag"
+}
+
+pub fn is_dark_enabled_for_domain(cfg: AppConfig, domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain)
+    let in_list = false
+    for ex in cfg.dark_exceptions {
+        if ex == d {
+            in_list = true
+            break
+        }
+    }
+    if cfg.dark_mode_default { !in_list } else { in_list }
+}
+
+pub fn is_adblock_enabled_for_domain(cfg: AppConfig, domain: str) -> bool {
+    if !cfg.adblock_enabled {
+        return false
+    }
+    let d = std.text.ascii_lower_str(domain)
+    for ex in cfg.adblock_exceptions {
+        if ex == d {
+            return false
+        }
+    }
+    true
+}
+
+pub fn record_history(mut cfg: AppConfig, title: str, url: str) {
+    if url.is_empty() || url.starts_with("lite://") || url.starts_with("about:") {
+        return
+    }
+    let key = normalize_url_key(url)
+    let visits: u64 = 1
+    let new_hist: Vec<HistoryEntry> = []
+    for h in cfg.history {
+        if normalize_url_key(h.url) == key {
+            visits = h.visits + 1
+        } else {
+            new_hist.push(h.clone())
+        }
+    }
+    let clean_title = if title.trim().is_empty() { extract_domain(url) } else { title.trim().clone() }
+    let out: Vec<HistoryEntry> = [HistoryEntry { title: clean_title, url: url.clone(), visits }]
+    for h in new_hist {
+        if out.len() >= 400 {
+            break
+        }
+        out.push(h.clone())
+    }
+    cfg.history = out
+}
+
+pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return default_config() }
+    let cfg = std.json.decode<AppConfig>(text) catch { _ => return default_config() }
+    if cfg.search_engines.is_empty() {
+        let fixed = cfg
+        fixed.search_engines = default_search_engines()
+        return fixed
+    }
+    cfg
+}
+
+pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } {
+    let encoded = std.json.encode(cfg)
+    let _ = std.sys.write_text(path, encoded) catch { _ => () }
+}
+
+pub fn build_suggest_url(cfg: AppConfig, query: str) -> str {
+    let se = current_search_engine(cfg)
+    let eng = std.text.ascii_lower_str(se.name)
+    let q = url_encode(query.trim())
+    if eng.contains("youtube") {
+        "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=$q"
+    } else if eng.contains("google") {
+        "https://suggestqueries.google.com/complete/search?client=firefox&q=$q"
+    } else if eng.contains("brave") {
+        "https://search.brave.com/api/suggest?q=$q"
+    } else if eng.contains("wiki") {
+        "https://en.wikipedia.org/w/api.php?action=opensearch&limit=6&search=$q"
+    } else {
+        "https://duckduckgo.com/ac/?q=$q&type=list"
+    }
+}
+
+pub fn is_dangerous_filename(filename: str) -> bool {
+    let low = std.text.ascii_lower_str(filename.trim())
+    let exts: Vec<str> = [
+        ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js",
+        ".jse", ".scr", ".hta", ".com", ".pif", ".lnk", ".reg", ".dll"
+    ]
+    for ext in exts {
+        if low.ends_with(ext) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn toggle_bookmark(mut cfg: AppConfig, title: str, url: str) -> bool {
+    let key = normalize_url_key(url)
+    let next: Vec<Bookmark> = []
+    let removed = false
+    for b in cfg.bookmarks {
+        if normalize_url_key(b.url) == key {
+            removed = true
+        } else {
+            next.push(b.clone())
+        }
+    }
+    if !removed {
+        let clean_title = if title.trim().is_empty() { extract_domain(url) } else { title.trim().clone() }
+        next.push(Bookmark { title: clean_title, url: url.clone() })
+    }
+    cfg.bookmarks = next
+    !removed
+}
+
+pub fn is_bookmarked(cfg: AppConfig, url: str) -> bool {
+    let key = normalize_url_key(url)
+    for b in cfg.bookmarks {
+        if normalize_url_key(b.url) == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns newline-delimited local suggestions: `kind\tlabel\tsublabel\turl`
+/// kind: "B" = bookmark, "H" = history (fuzzy-ranked via litebrowser_blood.fuzzy)
+pub fn local_suggestions_tsv(cfg: AppConfig, query: str) -> str {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let seen: Set<str> = Set.new()
+    let count: u64 = 0
+    for b in cfg.bookmarks {
+        if count >= 2 {
+            break
+        }
+        let hay = "${b.title} ${b.url}"
+        if litebrowser_blood.fuzzy.fuzzy_score(q, hay) > 0 {
+            let k = normalize_url_key(b.url)
+            if seen.insert(move k) {
+                let dom = extract_domain(b.url)
+                let lbl = if b.title.is_empty() { dom.clone() } else { b.title.clone() }
+                out.push_str("B\t$lbl\t$dom\t${b.url}\n")
+                count += 1
+            }
+        }
+    }
+    let hcnt: u64 = 0
+    for h in cfg.history {
+        if hcnt >= 3 {
+            break
+        }
+        let hay = "${h.title} ${h.url}"
+        if litebrowser_blood.fuzzy.fuzzy_score(q, hay) > 0 {
+            let k = normalize_url_key(h.url)
+            if seen.insert(move k) {
+                let dom = extract_domain(h.url)
+                let lbl = if h.title.is_empty() { dom.clone() } else { h.title.clone() }
+                out.push_str("H\t$lbl\t$dom\t${h.url}\n")
+                hcnt += 1
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Parses Netscape cookies.txt format into tab-separated lines:
+/// `domain\tpath\tname\tvalue\tsecure\thttp_only\texpires`
+pub fn parse_netscape_cookies_tsv(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let http_only = if trimmed.starts_with("#HttpOnly_") || trimmed.starts_with("#httponly_") {
+            "1"
+        } else {
+            "0"
+        }
+        if http_only == "0" && trimmed.starts_with("#") {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        if cols.len() >= 6 {
+            let raw_dom = cols[0].trim()
+            let dom = if http_only == "1" {
+                raw_dom[10..raw_dom.len()].clone()
+            } else {
+                raw_dom.clone()
+            }
+            let raw_path = cols[2].trim()
+            let path = if raw_path.is_empty() { "/" } else { raw_path }
+            let sec = std.text.ascii_lower_str(cols[3].trim())
+            let exp = cols[4].trim()
+            let name = cols[5].trim()
+            let val = if cols.len() >= 7 { cols[6].trim() } else { "" }
+            if !dom.is_empty() && !name.is_empty() {
+                let sec_flag = if sec == "true" || sec == "1" { "1" } else { "0" }
+                out.push_str("$dom\t$path\t$name\t$val\t$sec_flag\t$http_only\t$exp\n")
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

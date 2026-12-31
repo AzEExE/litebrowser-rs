@@ -1,0 +1,431 @@
+namespace litebrowser_blood.pages
+
+pub fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+}
+
+pub fn render_newtab_html(cfg: litebrowser_blood.config.AppConfig, blocked_total: u64) -> str {
+    let se = litebrowser_blood.config.current_search_engine(cfg)
+    let se_name = escape_html(se.name)
+    let tiles = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for b in cfg.bookmarks {
+        if count >= 8 {
+            break
+        }
+        let t = escape_html(b.title)
+        let u = escape_html(b.url)
+        let dom = escape_html(litebrowser_blood.config.extract_domain(b.url))
+        let letter = if !t.is_empty() { t[0..1] } else { "W" }
+        tiles.push_str("<a class=\"tile\" href=\"$u\"><div class=\"ico\">$letter</div><div class=\"lbl\">$t</div><div class=\"dom\">$dom</div></a>")
+        count += 1
+    }
+    let tiles_html = tiles.to_str() catch { std.Malformed { .. } => "" }
+    let blocked_s = std.text.show(blocked_total)
+
+    """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>New Tab</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #101016; color: #ececf4;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; padding: 32px 20px;
+  }
+  .logo-wrap { margin-bottom: 24px; }
+  @keyframes lbOrbit {
+    0%   { transform: translate(-84px, -74px) scale(0.75); opacity: 0; }
+    25%  { transform: translate(-84px, 74px) scale(0.95); opacity: 1; }
+    55%  { transform: translate(62px, 74px) scale(1.05); }
+    80%  { transform: translate(0, 0) scale(1.06); }
+    88%  { transform: translate(-4px, 2px) scale(0.98); }
+    94%  { transform: translate(3px, -2px) scale(1.01); }
+    100% { transform: translate(0, 0) scale(1); }
+  }
+  .dot { transform-box: fill-box; transform-origin: center; animation: lbOrbit 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+  .badge {
+    font-size: 11px; color: #a99ea6; background: #1a1418;
+    border: 1px solid #3c1b23; border-radius: 999px; padding: 4px 12px;
+    margin-bottom: 18px; letter-spacing: 0.3px;
+  }
+  .badge b { color: #f03248; }
+  .search-box {
+    width: 100%; max-width: 580px; display: flex; gap: 8px; margin-bottom: 28px;
+  }
+  .search-box input {
+    flex: 1; background: #17151c; border: 1px solid #35242b; border-radius: 12px;
+    padding: 13px 16px; color: #ececf4; font-size: 15px; outline: none;
+  }
+  .search-box input:focus { border-color: #d91e36; }
+  .search-box button {
+    background: #c81b32; border: none; border-radius: 12px; padding: 0 20px;
+    color: #fff; font-weight: 600; font-size: 14px; cursor: pointer;
+  }
+  .search-box button:hover { background: #e0243c; }
+  .grid {
+    width: 100%; max-width: 680px; display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px;
+  }
+  .tile {
+    background: #171821; border: 1px solid #262836; border-radius: 12px;
+    padding: 16px 12px; text-decoration: none; color: #ececf4;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .tile:hover { background: #1f2130; border-color: #464964; }
+  .ico {
+    width: 36px; height: 36px; border-radius: 10px; background: #26283a;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 16px; color: #b7b9d4;
+  }
+  .lbl { font-size: 13px; font-weight: 600; text-align: center; }
+  .dom { font-size: 11px; color: #8c8fa6; }
+</style>
+</head>
+<body>
+  <div class="logo-wrap">
+    <svg width="78" height="78" viewBox="0 0 512 512" fill="none">
+      <defs>
+        <linearGradient id="bloodGrad" x1="310" y1="116" x2="310" y2="274" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#EB2036"/>
+          <stop offset="100%" stop-color="#8A0A1A"/>
+        </linearGradient>
+      </defs>
+      <rect x="16" y="16" width="480" height="480" rx="112" fill="#161216" stroke="#6E1622" stroke-width="6"/>
+      <path d="M144 128H176A16 16 0 0 1 192 144V304A16 16 0 0 0 208 320H368A16 16 0 0 1 384 336V368A16 16 0 0 1 368 384H172A44 44 0 0 1 128 340V144A16 16 0 0 1 144 128Z" fill="#F5F2F4"/>
+      <g class="dot">
+        <path d="M310 116 C384 196 374 261 310 274 C246 261 236 196 310 116 Z" fill="url(#bloodGrad)"/>
+        <ellipse cx="289" cy="209" rx="11" ry="19" fill="#FFB9C3" fill-opacity="0.55"/>
+      </g>
+    </svg>
+  </div>
+  <div class="badge"><b>LiteBrowser Blood</b> &middot; Experimental Native Blood + WebView2 &middot; $blocked_s ads/trackers blocked</div>
+  <form class="search-box" onsubmit="go(event)">
+    <input id="q" type="text" placeholder="Search with $se_name or enter URL..." autofocus />
+    <button type="submit">Go</button>
+  </form>
+  <div class="grid">$tiles_html</div>
+<script>
+  function go(e) {
+    e.preventDefault();
+    const v = document.getElementById('q').value.trim();
+    if (v && window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'navigate', value: v }));
+    }
+  }
+</script>
+</body>
+</html>
+"""
+}
+
+pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count: u64, blocked_total: u64, pw_count: u64) -> str {
+    let dark_chk = if cfg.dark_mode_default { "checked" } else { "" }
+    let ad_chk = if cfg.adblock_enabled { "checked" } else { "" }
+    let https_chk = if cfg.https_only { "checked" } else { "" }
+    let strip_chk = if cfg.strip_tracking_params { "checked" } else { "" }
+    let pip_chk = if cfg.auto_pip { "checked" } else { "" }
+    let vert_chk = if cfg.vertical_tabs { "checked" } else { "" }
+    let low_chk = if cfg.low_ram_mode { "checked" } else { "" }
+    let rules_s = std.text.show(rule_count)
+    let blocked_s = std.text.show(blocked_total)
+    let pw_s = std.text.show(pw_count)
+    let perm_s = std.text.show(cfg.site_permissions.len())
+    let ceil_s = std.text.show(cfg.low_ram_ceiling_mb)
+
+    let opts = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for se in cfg.search_engines {
+        let sel = if i == cfg.selected_search_engine { " selected" } else { "" }
+        let name = escape_html(se.name)
+        let idx_s = std.text.show(i)
+        opts.push_str("<option value=\"$idx_s\"$sel>$name</option>")
+        i += 1
+    }
+    let opts_html = opts.to_str() catch { std.Malformed { .. } => "" }
+
+    """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #101016; color: #ececf4; font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; padding: 32px 20px; display: flex; justify-content: center; }
+  .wrap { width: 100%; max-width: 720px; display: flex; flex-direction: column; gap: 18px; }
+  h1 { font-size: 22px; font-weight: 600; }
+  .sub { font-size: 13px; color: #8c8fa6; }
+  .card { background: #171821; border: 1px solid #262836; border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+  h2 { font-size: 14px; color: #f04a5e; text-transform: uppercase; letter-spacing: 0.6px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .desc { font-size: 12px; color: #8c8fa6; margin-top: 2px; }
+  select, input[type=text], input[type=password] { background: #101018; border: 1px solid #2d3042; color: #ececf4; border-radius: 8px; padding: 7px 10px; font-size: 13px; }
+  button { background: #262838; border: 1px solid #35384d; color: #ececf4; border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; }
+  button.primary { background: #c81b32; border-color: #c81b32; color: #fff; font-weight: 600; }
+  .inline { display: flex; gap: 8px; flex-wrap: wrap; }
+  .inline input { flex: 1; min-width: 140px; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div>
+      <h1>LiteBrowser Blood Settings</h1>
+      <div class="sub">Experimental native Blood + WebView2 build &middot; $rules_s adblock rules &middot; $blocked_s blocked</div>
+    </div>
+    <div class="card">
+      <h2>General &amp; Appearance</h2>
+      <div class="row">
+        <div><label>Default Search Engine</label><div class="desc">Used by address bar and live search suggestions</div></div>
+        <select onchange="post({type:'set_search_engine', index: parseInt(this.value,10)})">$opts_html</select>
+      </div>
+      <div class="row">
+        <div><label>Smart Dark Mode by Default</label><div class="desc">Forces dark color-scheme and selectively inverts light-only pages</div></div>
+        <input type="checkbox" $dark_chk onchange="post({type:'set_flag', key:'dark_mode_default', val:this.checked})"/>
+      </div>
+      <div class="row">
+        <div><label>Vertical Tabs Sidebar</label><div class="desc">Arc/Zen-style left sidebar with controls on top</div></div>
+        <input type="checkbox" $vert_chk onchange="post({type:'set_flag', key:'vertical_tabs', val:this.checked})"/>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Adblock, Privacy &amp; Memory</h2>
+      <div class="row">
+        <div><label>Built-in Blood Adblock Engine</label><div class="desc">Blocks ad/tracker domains at WebResourceRequested before download</div></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button onclick="post({type:'update_filters'})">Update Lists</button>
+          <input type="checkbox" $ad_chk onchange="post({type:'set_flag', key:'adblock_enabled', val:this.checked})"/>
+        </div>
+      </div>
+      <div class="row">
+        <div><label>HTTPS-Only Mode</label><div class="desc">Automatically upgrades insecure http:// requests to https://</div></div>
+        <input type="checkbox" $https_chk onchange="post({type:'set_flag', key:'https_only', val:this.checked})"/>
+      </div>
+      <div class="row">
+        <div><label>Strip URL Tracking Parameters</label><div class="desc">Removes utm_*, fbclid, gclid, yclid, msclkid, and si trackers</div></div>
+        <input type="checkbox" $strip_chk onchange="post({type:'set_flag', key:'strip_tracking_params', val:this.checked})"/>
+      </div>
+      <div class="row">
+        <div><label>Auto Picture-in-Picture</label><div class="desc">Pops playing video into PiP on tab switch and docks back on return</div></div>
+        <input type="checkbox" $pip_chk onchange="post({type:'set_flag', key:'auto_pip', val:this.checked})"/>
+      </div>
+      <div class="row">
+        <div><label>Aggressive Low-RAM Tab Sleeping</label><div class="desc">Soft-sleeps and hard-discards inactive background tabs above $ceil_s MB</div></div>
+        <input type="checkbox" $low_chk onchange="post({type:'set_flag', key:'low_ram_mode', val:this.checked})"/>
+      </div>
+      <div class="row">
+        <div><label>Saved Site Permissions ($perm_s)</label><div class="desc">Camera, Microphone, Location, Notifications, and Clipboard</div></div>
+        <button onclick="post({type:'clear_permissions'})">Reset Permissions</button>
+      </div>
+      <div class="row">
+        <div><label>Default Browser (Windows 11)</label><div class="desc">Register LiteBrowser Blood in Windows Settings &rarr; Default Apps</div></div>
+        <button class="primary" onclick="post({type:'register_default'})">Set as Default Browser</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Encrypted Password Vault ($pw_s saved)</h2>
+      <div class="row">
+        <div><label>Search &amp; Manage Saved Passwords</label><div class="desc">Windows DPAPI encrypted vault &mdash; open dedicated searchable Passwords tab</div></div>
+        <div style="display:flex;gap:8px">
+          <button onclick="post({type:'import_passwords_csv'})">Import CSV...</button>
+          <button class="primary" onclick="post({type:'open_passwords'})">Open Passwords Tab</button>
+        </div>
+      </div>
+      <div class="inline">
+        <input id="pwUrl" type="text" placeholder="Website URL (https://...)"/>
+        <input id="pwUser" type="text" placeholder="Username / Email"/>
+        <input id="pwPass" type="password" placeholder="Password"/>
+        <button class="primary" onclick="addPw()">Save</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Cookie Importer (Netscape Format)</h2>
+      <div class="desc">Paste Netscape <code>cookies.txt</code> lines below or pick a <code>cookies.txt</code> file to import directly into WebView2 CookieManager (supports <code>#HttpOnly_</code>, <code>Secure</code>, and expiry timestamps).</div>
+      <textarea id="ckTxt" style="width:100%;min-height:76px;background:#101018;border:1px solid #2d3042;color:#ececf4;border-radius:8px;padding:8px;font-family:monospace;font-size:12px" placeholder="# Netscape HTTP Cookie File"></textarea>
+      <div class="row">
+        <button onclick="post({type:'import_cookies_file'})">Choose cookies.txt File...</button>
+        <button class="primary" onclick="impCk()">Import Pasted Cookies</button>
+      </div>
+    </div>
+  </div>
+<script>
+  function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
+  function addPw(){
+    const url=document.getElementById('pwUrl').value.trim();
+    const username=document.getElementById('pwUser').value.trim();
+    const password=document.getElementById('pwPass').value;
+    if(url&&password){ post({type:'add_password', url, username, password}); }
+  }
+  function impCk(){
+    const text=document.getElementById('ckTxt').value;
+    if(text.trim()){ post({type:'import_cookies', text}); document.getElementById('ckTxt').value=''; }
+  }
+</script>
+</body>
+</html>
+"""
+}
+
+pub fn render_history_html(cfg: litebrowser_blood.config.AppConfig) -> str {
+    let total_s = std.text.show(cfg.history.len())
+    let rows = std.bytes.Bytes.new()
+    for h in cfg.history {
+        let title = escape_html(h.title)
+        let url = escape_html(h.url)
+        let dom = escape_html(litebrowser_blood.config.extract_domain(h.url))
+        let blob = escape_html(std.text.ascii_lower_str("${h.title} ${h.url}"))
+        rows.push_str("<div class=\"item\" data-s=\"$blob\"><a href=\"$url\"><div class=\"t\">$title</div><div class=\"u\">$dom &mdash; $url</div></a></div>")
+    }
+    let rows_html = if cfg.history.is_empty() {
+        "<div class=\"empty\">No browsing history yet.</div>"
+    } else {
+        rows.to_str() catch { std.Malformed { .. } => "" }
+    }
+    """
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>History</title>
+<style>
+  :root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}
+  body{background:#101016;color:#ececf4;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;padding:32px 20px;display:flex;justify-content:center}
+  .wrap{width:100%;max-width:780px;display:flex;flex-direction:column;gap:14px}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  input{flex:1;background:#171822;border:1px solid #2d3042;color:#ececf4;border-radius:10px;padding:10px 14px;font-size:14px;outline:none}
+  .item{background:#171821;border:1px solid #262836;border-radius:10px;padding:12px 14px}
+  .item a{text-decoration:none;color:inherit;display:block}
+  .t{font-size:14px;font-weight:600}.u{font-size:12px;color:#8c8fa6;margin-top:3px;word-break:break-all}
+  .empty{color:#8c8fa6;text-align:center;padding:40px}
+</style></head><body>
+<div class="wrap">
+  <div class="top"><h1>History ($total_s)</h1><input placeholder="Search history..." oninput="flt(this.value)"/></div>
+  <div id="list" style="display:flex;flex-direction:column;gap:8px">$rows_html</div>
+</div>
+<script>function flt(q){q=q.toLowerCase();for(const el of document.querySelectorAll('.item'))el.style.display=el.dataset.s.includes(q)?'':'none';}</script>
+</body></html>
+"""
+}
+
+pub fn render_passwords_html(entries_json: str) -> str {
+    """
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Passwords</title>
+<style>
+  :root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}
+  body{background:#101016;color:#ececf4;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;padding:32px 20px;display:flex;justify-content:center}
+  .wrap{width:100%;max-width:820px;display:flex;flex-direction:column;gap:14px}
+  .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  input{background:#171822;border:1px solid #2d3042;color:#ececf4;border-radius:10px;padding:9px 12px;font-size:13px;outline:none}
+  .search{flex:1;min-width:220px}
+  .card{background:#171821;border:1px solid #262836;border-radius:10px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .meta{min-width:0;flex:1}.site{font-weight:600;font-size:14px}.usr{font-size:12px;color:#9ea0b8;margin-top:2px}
+  .pw{font-family:monospace;font-size:12px;color:#c9cbdf;margin-top:4px}
+  .acts{display:flex;gap:6px;flex-shrink:0}
+  button{background:#262838;border:1px solid #35384d;color:#ececf4;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer}
+  button.primary{background:#684ee0;border-color:#684ee0;color:#fff;font-weight:600}
+  button.danger{background:#3a1d24;border-color:#5b2833;color:#ff8a96}
+  .empty{color:#8c8fa6;text-align:center;padding:36px}
+</style></head><body>
+<div class="wrap">
+  <div class="top"><h1 id="hdr">Passwords</h1><input class="search" placeholder="Search by site, URL, or username..." oninput="render(this.value)"/></div>
+  <div class="top">
+    <input id="aUrl" placeholder="Site URL (https://...)" style="flex:1"/>
+    <input id="aUser" placeholder="Username / Email" style="flex:1"/>
+    <input id="aPass" type="password" placeholder="Password" style="flex:1"/>
+    <button class="primary" onclick="addPw()">Add Login</button>
+  </div>
+  <div id="list" style="display:flex;flex-direction:column;gap:8px"></div>
+</div>
+<script>
+  const DATA = $entries_json;
+  const shown = new Set();
+  function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
+  function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function copy(t){ if(navigator.clipboard) navigator.clipboard.writeText(t); }
+  function addPw(){
+    const url=document.getElementById('aUrl').value.trim(), username=document.getElementById('aUser').value.trim(), password=document.getElementById('aPass').value;
+    if(url&&password) post({type:'add_password', url, username, password});
+  }
+  function render(q){
+    q=(q||'').toLowerCase();
+    const list=document.getElementById('list');
+    let html='', n=0;
+    DATA.forEach((p,i)=>{
+      const hay=((p.name||'')+' '+(p.url||'')+' '+(p.username||'')).toLowerCase();
+      if(q && !hay.includes(q)) return;
+      n++;
+      const vis=shown.has(i);
+      html+='<div class="card"><div class="meta"><div class="site">'+esc(p.name||p.url)+'</div><div class="usr">'+esc(p.username)+' &middot; '+esc(p.url)+'</div><div class="pw">'+(vis?esc(p.password):'&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;')+'</div></div><div class="acts"><button onclick="toggle('+i+')">'+(vis?'Hide':'Show')+'</button><button onclick="copy(DATA['+i+'].username)">Copy User</button><button onclick="copy(DATA['+i+'].password)">Copy Pass</button><button class="danger" onclick="post({type:\'delete_password\',index:'+i+'})">&times;</button></div></div>';
+    });
+    document.getElementById('hdr').textContent = 'Passwords (' + n + ')';
+    list.innerHTML = html || '<div class="empty">No matching saved passwords.</div>';
+  }
+  function toggle(i){ if(shown.has(i)) shown.delete(i); else shown.add(i); render(document.querySelector('.search').value); }
+  render('');
+</script>
+</body></html>
+"""
+}
+
+pub fn render_downloads_html(downloads_json: str) -> str {
+    """
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Downloads</title>
+<style>
+  :root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}
+  body{background:#101016;color:#ececf4;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;padding:32px 20px;display:flex;justify-content:center}
+  .wrap{width:100%;max-width:820px;display:flex;flex-direction:column;gap:14px}
+  .top{display:flex;align-items:center;gap:12px}
+  input{flex:1;background:#171822;border:1px solid #2d3042;color:#ececf4;border-radius:10px;padding:9px 14px;font-size:13px;outline:none}
+  .card{background:#171821;border:1px solid #262836;border-radius:10px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .meta{flex:1;min-width:0}.row1{display:flex;align-items:center;gap:8px}.name{font-weight:600;font-size:14px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:999px;font-weight:600}
+  .ok{background:#163829;color:#52e3a0}.dl{background:#381622;color:#ff6d80}.err{background:#3a1d24;color:#ff8a96}
+  .bar{height:5px;background:#262838;border-radius:999px;margin-top:6px;overflow:hidden}.fill{height:100%;background:linear-gradient(90deg,#c81b32,#38d996)}
+  .sub{font-size:12px;color:#8c8fa6;margin-top:4px;word-break:break-all}
+  .acts{display:flex;gap:6px;flex-shrink:0}
+  button{background:#262838;border:1px solid #35384d;color:#ececf4;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer}
+  button.danger{background:#3a1d24;border-color:#5b2833;color:#ff8a96}
+  .empty{color:#8c8fa6;text-align:center;padding:36px}
+</style></head><body>
+<div class="wrap">
+  <div class="top"><h1 id="hdr">Downloads</h1><input placeholder="Search downloads..." oninput="render(this.value)"/><button class="danger" onclick="post({type:'clear_downloads'})">Clear List</button></div>
+  <div id="list" style="display:flex;flex-direction:column;gap:8px"></div>
+</div>
+<script>
+  const DATA = $downloads_json;
+  function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
+  function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function fmtB(b){ if(b>=1048576) return (b/1048576).toFixed(1)+' MB'; if(b>=1024) return (b/1024).toFixed(1)+' KB'; return b+' B'; }
+  function render(q){
+    q=(q||'').toLowerCase();
+    let html='', n=0;
+    DATA.forEach((d,i)=>{
+      const hay=((d.filename||'')+' '+(d.url||'')).toLowerCase();
+      if(q && !hay.includes(q)) return;
+      n++;
+      const done = d.state === 'completed' || (d.total > 0 && d.received >= d.total);
+      const cls = done ? 'ok' : (d.state === 'interrupted' ? 'err' : 'dl');
+      const lbl = done ? 'Downloaded' : (d.state === 'interrupted' ? 'Interrupted' : 'Downloading');
+      const pct = d.total > 0 ? Math.min(100, Math.round(d.received * 100 / d.total)) : (done ? 100 : 0);
+      const bar = done ? '' : '<div class="bar"><div class="fill" style="width:'+pct+'%"></div></div>';
+      const openBtns = done ? '<button onclick="post({type:\'open_download\',index:'+i+'})">Open</button><button onclick="post({type:\'show_download\',index:'+i+'})">Folder</button>' : '';
+      html += '<div class="card"><div class="meta"><div class="row1"><span class="name">'+esc(d.filename)+'</span><span class="badge '+cls+'">'+lbl+'</span></div>'+bar+'<div class="sub">'+fmtB(d.received||d.total||0)+' &mdash; '+esc(d.url)+'</div></div><div class="acts">'+openBtns+'</div></div>';
+    });
+    document.getElementById('hdr').textContent = 'Downloads (' + n + ')';
+    document.getElementById('list').innerHTML = html || '<div class="empty">No downloads yet. Press Ctrl+J anytime to open Downloads.</div>';
+  }
+  render('');
+</script>
+</body></html>
+"""
+}
