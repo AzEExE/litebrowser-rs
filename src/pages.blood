@@ -238,7 +238,7 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
         <button class="primary" onclick="post({type:'register_default'})">Set as Default Browser</button>
       </div>
       <div class="row">
-        <div><label>Software Updates (Blood Edition v0.1.3)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
+        <div><label>Software Updates (Blood Edition v0.1.4)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
         <button onclick="post({type:'check_updates'})">Check for Updates</button>
       </div>
     </div>
@@ -376,7 +376,8 @@ pub fn render_history_html(cfg: litebrowser_blood.config.AppConfig) -> str {
         let dom = escape_html(litebrowser_blood.config.extract_domain(h.url))
         let blob = escape_html(std.text.ascii_lower_str("${h.title} $dom"))
         let idx_s = std.text.show(hi)
-        rows.push_str("<div class=\"item\" data-s=\"$blob\"><a href=\"$url\" title=\"$url\"><div class=\"t\">$title</div><div class=\"u\">$dom &mdash; $url</div></a><button class=\"del\" title=\"Delete item\" onclick=\"delOne($idx_s)\">&times;</button></div>")
+        let ts_s = std.text.show(h.visited_at)
+        rows.push_str("<div class=\"item\" data-s=\"$blob\"><a href=\"$url\" title=\"$url\"><div class=\"t\">$title</div><div class=\"u\">$dom &mdash; $url</div></a><span class=\"ts\" data-ts=\"$ts_s\"></span><button class=\"del\" title=\"Delete item\" onclick=\"delOne($idx_s)\">&times;</button></div>")
         hi += 1
     }
     let rows_html = if cfg.history.is_empty() {
@@ -400,6 +401,7 @@ pub fn render_history_html(cfg: litebrowser_blood.config.AppConfig) -> str {
   .item{background:#171821;border:1px solid #262836;border-radius:10px;padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;overflow:hidden}
   .item a{text-decoration:none;color:inherit;display:block;flex:1;min-width:0;overflow:hidden}
   .item .del{background:#2a1820;border:1px solid #4d2230;color:#ff8a96;padding:4px 9px;font-size:14px;border-radius:7px;flex-shrink:0}
+  .ts{font-size:11px;color:#8c8fa6;white-space:nowrap;flex-shrink:0}
   .t{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .u{font-size:12px;color:#8c8fa6;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .empty{color:#8c8fa6;text-align:center;padding:40px}
@@ -414,6 +416,20 @@ pub fn render_history_html(cfg: litebrowser_blood.config.AppConfig) -> str {
   function delOne(idx){
     post({type:'delete_history_item', index: idx});
   }
+  function fmtTs(sec){
+    if(!sec) return 'Earlier';
+    const d = new Date(sec * 1000), now = new Date();
+    const hm = d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+    const sameDay = (a,b) => a.getFullYear()===b.getFullYear() && a.getMonth()===b.getMonth() && a.getDate()===b.getDate();
+    if(sameDay(d, now)) return 'Today, ' + hm;
+    const yest = new Date(now.getTime() - 86400000);
+    if(sameDay(d, yest)) return 'Yesterday, ' + hm;
+    const ds = d.toLocaleDateString([], {month:'short', day:'numeric', year: d.getFullYear()===now.getFullYear() ? undefined : 'numeric'});
+    return ds + ', ' + hm;
+  }
+  document.addEventListener('DOMContentLoaded', ()=>{
+    for(const el of document.querySelectorAll('.ts')) el.textContent = fmtTs(parseInt(el.dataset.ts, 10) || 0);
+  });
 </script>
 </head><body>
 <div class="wrap">

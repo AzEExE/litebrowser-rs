@@ -9,7 +9,7 @@
 
 ## Highlights
 
-- **Blood Core + Thin Native Win32/COM Host:** Adblock engine, config/history/bookmarks, fuzzy matcher, dark mode & YouTube adblock scripts, Netscape cookie parser, and internal `lite://` pages are written in Blood (`v0.0.28`) and exported over C ABI (`lb_*`) to a minimal Win32/WebView2 host (`native/win_host.c`).
+- **Blood Core + Thin Native Win32/COM Host:** Adblock engine, config/history/bookmarks, fuzzy matcher, dark mode & YouTube adblock scripts, Netscape cookie parser, and internal `lite://` pages are written in Blood (`v0.0.30`) and exported over C ABI (`lb_*`) to a minimal Win32/WebView2 host (`native/win_host.c`).
 - **Low-RAM Optimizations:**
   - Disabled `BackForwardCache`, `Prerender2`, `MediaRouter`, `DialMediaRouteProvider`, and `LiveCaption`, plus `--process-per-site` renderer sharing.
   - 64 KB 3-hash Bloom filter + 64-bit FNV-1a hashed domain set (`Set<u64>`) for EasyList/hosts adblocking with dynamic zero-IPC unhooking when adblock is disabled on a site.
@@ -29,7 +29,7 @@
 
 ## Building from Source
 
-Requires **Blood (`v0.0.28+`)**, **LLVM/Clang**, and **Visual Studio Build Tools (x64)** on Windows:
+Requires **Blood (`v0.0.30+`)**, **LLVM/Clang**, and **Visual Studio Build Tools (x64)** on Windows:
 
 ```powershell
 blood test

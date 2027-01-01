@@ -365,7 +365,7 @@ static void apply_app_identity(HWND hwnd) {
 #define WM_APP_VAULT_AUTH   (WM_APP + 66)
 #define WM_APP_UPDATE_STATE (WM_APP + 67)
 
-#define BLOOD_VERSION "0.1.3"
+#define BLOOD_VERSION "0.1.4"
 #define LBTB_MAGIC    0x4C425442UL
 
 enum {
@@ -674,7 +674,7 @@ static char *winhttp_get_ex(const char *url_utf8, size_t max_bytes, size_t *out_
     uc.dwStructSize = sizeof(uc); uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) { free(wurl); return NULL; }
     free(wurl);
-    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
     if (!ses) return NULL;
     int rto = (max_bytes > 1024 * 1024) ? 20000 : 5000;
     WinHttpSetTimeouts(ses, 4000, 4000, 4000, rto);
@@ -1990,10 +1990,11 @@ typedef int (__cdecl *PFN_sqlite3_open_v2)(const char *, void **, int, const cha
 typedef int (__cdecl *PFN_sqlite3_prepare_v2)(void *, const char *, int, void **, const char **);
 typedef int (__cdecl *PFN_sqlite3_step)(void *);
 typedef const unsigned char *(__cdecl *PFN_sqlite3_column_text)(void *, int);
+typedef int64_t (__cdecl *PFN_sqlite3_column_int64)(void *, int);
 typedef int (__cdecl *PFN_sqlite3_finalize)(void *);
 typedef int (__cdecl *PFN_sqlite3_close)(void *);
 
-static int import_sqlite_rows(const wchar_t *src_db, const char *sql, BOOL is_bookmark) {
+static int import_sqlite_rows(const wchar_t *src_db, const char *sql, BOOL is_bookmark, int ts_mode) {
     if (!path_exists_w(src_db)) return 0;
     wchar_t tmp_dir[MAX_PATH] = {0}, tmp_db[MAX_PATH] = {0};
     GetTempPathW(MAX_PATH, tmp_dir);
@@ -2001,12 +2002,13 @@ static int import_sqlite_rows(const wchar_t *src_db, const char *sql, BOOL is_bo
     if (!CopyFileW(src_db, tmp_db, FALSE)) return 0;
     HMODULE mod = LoadLibraryW(L"winsqlite3.dll");
     if (!mod) { DeleteFileW(tmp_db); return 0; }
-    PFN_sqlite3_open_v2     fn_open  = (PFN_sqlite3_open_v2)GetProcAddress(mod, "sqlite3_open_v2");
-    PFN_sqlite3_prepare_v2  fn_prep  = (PFN_sqlite3_prepare_v2)GetProcAddress(mod, "sqlite3_prepare_v2");
-    PFN_sqlite3_step        fn_step  = (PFN_sqlite3_step)GetProcAddress(mod, "sqlite3_step");
-    PFN_sqlite3_column_text fn_text  = (PFN_sqlite3_column_text)GetProcAddress(mod, "sqlite3_column_text");
-    PFN_sqlite3_finalize    fn_fin   = (PFN_sqlite3_finalize)GetProcAddress(mod, "sqlite3_finalize");
-    PFN_sqlite3_close       fn_close = (PFN_sqlite3_close)GetProcAddress(mod, "sqlite3_close");
+    PFN_sqlite3_open_v2      fn_open  = (PFN_sqlite3_open_v2)GetProcAddress(mod, "sqlite3_open_v2");
+    PFN_sqlite3_prepare_v2   fn_prep  = (PFN_sqlite3_prepare_v2)GetProcAddress(mod, "sqlite3_prepare_v2");
+    PFN_sqlite3_step         fn_step  = (PFN_sqlite3_step)GetProcAddress(mod, "sqlite3_step");
+    PFN_sqlite3_column_text  fn_text  = (PFN_sqlite3_column_text)GetProcAddress(mod, "sqlite3_column_text");
+    PFN_sqlite3_column_int64 fn_i64   = (PFN_sqlite3_column_int64)GetProcAddress(mod, "sqlite3_column_int64");
+    PFN_sqlite3_finalize     fn_fin   = (PFN_sqlite3_finalize)GetProcAddress(mod, "sqlite3_finalize");
+    PFN_sqlite3_close        fn_close = (PFN_sqlite3_close)GetProcAddress(mod, "sqlite3_close");
     int count = 0;
     if (fn_open && fn_prep && fn_step && fn_text && fn_fin && fn_close) {
         char *db_utf8 = wstr_to_utf8(tmp_db);
@@ -2020,7 +2022,17 @@ static int import_sqlite_rows(const wchar_t *src_db, const char *sql, BOOL is_bo
                     if (u && (strncmp(u, "http://", 7) == 0 || strncmp(u, "https://", 8) == 0)) {
                         const char *title = (t && t[0]) ? t : u;
                         if (is_bookmark) add_bookmark_if_missing(title, u);
-                        else lb_record_history(g_app.brain, (const uint8_t *)title, strlen(title), (const uint8_t *)u, strlen(u), now_unix_secs());
+                        else {
+                            uint64_t ts = now_unix_secs();
+                            if (fn_i64 && ts_mode == 1) {
+                                int64_t raw = fn_i64(stmt, 2);
+                                if (raw > 11644473600000000LL) ts = (uint64_t)((raw / 1000000LL) - 11644473600LL);
+                            } else if (fn_i64 && ts_mode == 2) {
+                                int64_t raw = fn_i64(stmt, 2);
+                                if (raw > 1000000LL) ts = (uint64_t)(raw / 1000000LL);
+                            }
+                            lb_record_history(g_app.brain, (const uint8_t *)title, strlen(title), (const uint8_t *)u, strlen(u), ts);
+                        }
                         count++;
                     }
                 }
@@ -2084,11 +2096,11 @@ static void import_browser_profile(void *wv, const char *id, BOOL do_bm, BOOL do
     wchar_t p[MAX_PATH];
     if (kind == 1) {
         if (do_bm) { _snwprintf(p, MAX_PATH, L"%ls\\Bookmarks", dir); bm_n = import_chromium_bookmarks_file(p); }
-        if (do_hist) { _snwprintf(p, MAX_PATH, L"%ls\\History", dir); hi_n = import_sqlite_rows(p, "SELECT title, url FROM urls ORDER BY last_visit_time DESC LIMIT 300", FALSE); }
+        if (do_hist) { _snwprintf(p, MAX_PATH, L"%ls\\History", dir); hi_n = import_sqlite_rows(p, "SELECT title, url, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT 300", FALSE, 1); }
     } else if (kind == 2) {
         _snwprintf(p, MAX_PATH, L"%ls\\places.sqlite", dir);
-        if (do_bm) bm_n = import_sqlite_rows(p, "SELECT b.title, p.url FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id WHERE b.type = 1", TRUE);
-        if (do_hist) hi_n = import_sqlite_rows(p, "SELECT title, url FROM moz_places WHERE visit_count > 0 ORDER BY last_visit_date DESC LIMIT 300", FALSE);
+        if (do_bm) bm_n = import_sqlite_rows(p, "SELECT b.title, p.url FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id WHERE b.type = 1", TRUE, 0);
+        if (do_hist) hi_n = import_sqlite_rows(p, "SELECT title, url, last_visit_date FROM moz_places WHERE visit_count > 0 ORDER BY last_visit_date DESC LIMIT 300", FALSE, 2);
     } else if (kind == 3) {
         if (do_bm || do_hist) {
             _snwprintf(p, MAX_PATH, L"%ls\\config.json", dir);
