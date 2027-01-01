@@ -65,4 +65,4 @@ Run `.\register-default-browser.ps1` (or click **Register as Default Browser** i
 
 ## License
 
-This project is licensed under the [LiteBrowser RS Source-Available License (No AI Training)](LICENSE). Using this repository, its source code, assets, or documentation for AI or machine learning training is strictly prohibited without prior written consent.
+This project is licensed under the [GNU General Public License v3.0 (GPL-3.0-or-later)](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party crate and asset attributions.

@@ -2,6 +2,7 @@
 name = "litebrowser-rs"
 version = "0.1.8"
 edition = "2021"
+license = "GPL-3.0-or-later"
 description = "Low-RAM native Windows 11 browser powered by Rust, WebView2, and adblock-rust"
 
 [dependencies]
