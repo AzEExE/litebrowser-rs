@@ -11,6 +11,7 @@ pub struct HistoryEntry {
     pub title: str
     pub url: str
     pub visits: u64
+    pub visited_at: u64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -327,7 +328,7 @@ pub fn is_adblock_enabled_for_domain(cfg: AppConfig, domain: str) -> bool {
     true
 }
 
-pub fn record_history(mut cfg: AppConfig, title: str, url: str) {
+pub fn record_history_at(mut cfg: AppConfig, title: str, url: str, visited_at: u64) {
     if url.is_empty() || url.starts_with("lite://") || url.starts_with("about:") {
         return
     }
@@ -342,7 +343,7 @@ pub fn record_history(mut cfg: AppConfig, title: str, url: str) {
         }
     }
     let clean_title = if title.trim().is_empty() { extract_domain(url) } else { title.trim().clone() }
-    let out: Vec<HistoryEntry> = [HistoryEntry { title: clean_title, url: url.clone(), visits }]
+    let out: Vec<HistoryEntry> = [HistoryEntry { title: clean_title, url: url.clone(), visits, visited_at }]
     for h in new_hist {
         if out.len() >= 400 {
             break
@@ -350,6 +351,46 @@ pub fn record_history(mut cfg: AppConfig, title: str, url: str) {
         out.push(h.clone())
     }
     cfg.history = out
+}
+
+pub fn record_history(mut cfg: AppConfig, title: str, url: str) {
+    record_history_at(mut cfg, title, url, 0)
+}
+
+/// Deletes history entries visited at or after `cutoff_secs` (or all history if `cutoff_secs == 0`).
+pub fn clear_history_range(mut cfg: AppConfig, cutoff_secs: u64) -> u64 {
+    if cutoff_secs == 0 {
+        let removed = cfg.history.len()
+        cfg.history = []
+        return removed
+    }
+    let kept: Vec<HistoryEntry> = []
+    let removed: u64 = 0
+    for h in cfg.history {
+        if h.visited_at >= cutoff_secs {
+            removed += 1
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    cfg.history = kept
+    removed
+}
+
+pub fn delete_history_index(mut cfg: AppConfig, idx: u64) -> bool {
+    if idx >= cfg.history.len() {
+        return false
+    }
+    let kept: Vec<HistoryEntry> = []
+    let i: u64 = 0
+    for h in cfg.history {
+        if i != idx {
+            kept.push(h.clone())
+        }
+        i += 1
+    }
+    cfg.history = kept
+    true
 }
 
 pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {

@@ -129,7 +129,7 @@ pub fn render_newtab_html(cfg: litebrowser_blood.config.AppConfig, blocked_total
 """
 }
 
-pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count: u64, blocked_total: u64, pw_count: u64) -> str {
+pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count: u64, blocked_total: u64, pw_count: u64, browsers_json: str) -> str {
     let dark_chk = if cfg.dark_mode_default { "checked" } else { "" }
     let ad_chk = if cfg.adblock_enabled { "checked" } else { "" }
     let https_chk = if cfg.https_only { "checked" } else { "" }
@@ -176,6 +176,11 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
   button.primary { background: #c81b32; border-color: #c81b32; color: #fff; font-weight: 600; }
   .inline { display: flex; gap: 8px; flex-wrap: wrap; }
   .inline input { flex: 1; min-width: 140px; }
+  .toast { position: fixed; right: 24px; bottom: 24px; z-index: 9999; background: #181a24; border: 1px solid #2e8f65; color: #ececf4; border-radius: 12px; padding: 13px 18px; box-shadow: 0 12px 32px rgba(0,0,0,0.55); display: flex; align-items: center; gap: 10px; font-size: 13px; max-width: 420px; opacity: 0; transform: translateY(12px); pointer-events: none; transition: opacity 0.2s ease, transform 0.2s ease; cursor: pointer; }
+  .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
+  .toast.err { border-color: #c81b32; }
+  .toast .dot { width: 10px; height: 10px; border-radius: 50%; background: #38d996; flex-shrink: 0; }
+  .toast.err .dot { background: #ff4d64; }
 </style>
 </head>
 <body>
@@ -233,37 +238,79 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
         <button class="primary" onclick="post({type:'register_default'})">Set as Default Browser</button>
       </div>
       <div class="row">
-        <div><label>Software Updates (Blood Edition v0.1.1)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
+        <div><label>Software Updates (Blood Edition v0.1.2)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
         <button onclick="post({type:'check_updates'})">Check for Updates</button>
       </div>
     </div>
     <div class="card">
-      <h2>Encrypted Password Vault ($pw_s saved)</h2>
+      <h2>Import from Other Browsers</h2>
       <div class="row">
-        <div><label>Search &amp; Manage Saved Passwords</label><div class="desc">Windows DPAPI encrypted vault &mdash; open dedicated searchable Passwords tab</div></div>
-        <div style="display:flex;gap:8px">
-          <button onclick="post({type:'import_passwords_csv'})">Import CSV...</button>
-          <button class="primary" onclick="post({type:'open_passwords'})">Open Passwords Tab</button>
+        <div>
+          <label>Detected Browser Profile</label>
+          <div class="desc">Imports bookmarks &amp; history directly from Chrome, Edge, Brave, Firefox, Opera, Vivaldi, or LiteBrowser RS</div>
+        </div>
+        <select id="impBrowserSel" onchange="onBrowserSel()"></select>
+      </div>
+      <div class="row">
+        <div style="display:flex;gap:14px;align-items:center;font-size:13px">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="impBm" checked/> Bookmarks</label>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="impHi" checked/> History</label>
+          <label id="impPwWrap" style="display:none;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="impPw" checked/> Passwords</label>
+        </div>
+        <button class="primary" id="impBrowserBtn" onclick="impBrowser()">Import Browser Data</button>
+      </div>
+      <div class="row">
+        <div class="desc">Or import exported files from any browser (Chrome/Edge/Firefox/Bitwarden):</div>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button onclick="document.getElementById('bmHtmlFile').click()">Bookmarks HTML...</button>
+          <button onclick="document.getElementById('pwCsvFile').click()">Passwords CSV...</button>
         </div>
       </div>
+      <div style="border-top:1px solid #262836;margin:2px 0"></div>
+      <div class="row">
+        <div>
+          <label id="pwVaultHdr">Encrypted Password Vault ($pw_s saved)</label>
+          <div class="desc">Stored in Windows DPAPI <code>vault.bin</code> &mdash; auto-fills logins on HTTPS sites</div>
+        </div>
+        <button class="primary" onclick="post({type:'open_passwords'})">Open Passwords Tab</button>
+      </div>
       <div class="inline">
-        <input id="pwUrl" type="text" placeholder="Website URL (https://...)"/>
+        <input id="pwUrl" type="text" placeholder="Site URL (https://...)"/>
         <input id="pwUser" type="text" placeholder="Username / Email"/>
         <input id="pwPass" type="password" placeholder="Password"/>
         <button class="primary" onclick="addPw()">Save</button>
       </div>
+      <input type="file" id="bmHtmlFile" accept=".html,.htm" style="display:none" onchange="readImportFile(this,'import_bookmarks_html')"/>
+      <input type="file" id="pwCsvFile" accept=".csv" style="display:none" onchange="readImportFile(this,'import_passwords_csv')"/>
     </div>
     <div class="card">
       <h2>Cookie Importer (Netscape Format)</h2>
       <div class="desc">Paste Netscape <code>cookies.txt</code> lines below or pick a <code>cookies.txt</code> file to import directly into WebView2 CookieManager (supports <code>#HttpOnly_</code>, <code>Secure</code>, and expiry timestamps).</div>
       <textarea id="ckTxt" style="width:100%;min-height:76px;background:#101018;border:1px solid #2d3042;color:#ececf4;border-radius:8px;padding:8px;font-family:monospace;font-size:12px" placeholder="# Netscape HTTP Cookie File"></textarea>
+      <input type="file" id="ckFile" accept=".txt" style="display:none" onchange="readImportFile(this,'import_cookies')"/>
       <div class="row">
-        <button onclick="post({type:'import_cookies_file'})">Choose cookies.txt File...</button>
+        <button onclick="document.getElementById('ckFile').click()">Choose cookies.txt File...</button>
         <button class="primary" onclick="impCk()">Import Pasted Cookies</button>
       </div>
     </div>
   </div>
+  <div id="liteToast" class="toast" onclick="this.classList.remove('show')"><span class="dot"></span><span id="liteToastMsg"></span></div>
 <script>
+  const BROWSERS = $browsers_json;
+  let toastTimer = null;
+  window.__liteNotify = function(msg, ok, pwCount){
+    const el = document.getElementById('liteToast');
+    const txt = document.getElementById('liteToastMsg');
+    if(typeof pwCount === 'number' && pwCount >= 0){
+      const hdr = document.getElementById('pwVaultHdr');
+      if(hdr) hdr.textContent = 'Encrypted Password Vault (' + pwCount + ' saved)';
+    }
+    if(!el || !txt) return;
+    txt.textContent = msg;
+    el.className = 'toast show' + (ok === false ? ' err' : '');
+    if(toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(()=>{ el.classList.remove('show'); }, 4500);
+  };
   function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
   function addPw(){
     const url=document.getElementById('pwUrl').value.trim();
@@ -275,6 +322,44 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
     const text=document.getElementById('ckTxt').value;
     if(text.trim()){ post({type:'import_cookies', text}); document.getElementById('ckTxt').value=''; }
   }
+  function readImportFile(inp, msgType){
+    const f = inp.files && inp.files[0];
+    if(!f) return;
+    const r = new FileReader();
+    r.onload = function(){
+      const text = String(r.result || '');
+      if(text.trim()) post({type: msgType, text});
+      inp.value = '';
+    };
+    r.readAsText(f);
+  }
+  function onBrowserSel(){
+    const sel = document.getElementById('impBrowserSel');
+    const b = (BROWSERS || []).find(x => x.id === sel.value);
+    const wrap = document.getElementById('impPwWrap');
+    if(wrap) wrap.style.display = (b && b.has_pw) ? 'flex' : 'none';
+  }
+  function impBrowser(){
+    const sel = document.getElementById('impBrowserSel');
+    if(!sel || !sel.value) return;
+    const bm = !!document.getElementById('impBm').checked;
+    const hi = !!document.getElementById('impHi').checked;
+    const pwWrap = document.getElementById('impPwWrap');
+    const pw = (pwWrap && pwWrap.style.display !== 'none') && !!document.getElementById('impPw').checked;
+    if(!bm && !hi && !pw) return;
+    post({type:'import_browser_profile', id: sel.value, bookmarks: bm, history: hi, passwords: pw});
+  }
+  (function initBrowsers(){
+    const sel = document.getElementById('impBrowserSel');
+    const btn = document.getElementById('impBrowserBtn');
+    if(!BROWSERS || !BROWSERS.length){
+      sel.innerHTML = '<option value="">None detected</option>';
+      sel.disabled = true; btn.disabled = true; btn.style.opacity = '0.5';
+      return;
+    }
+    sel.innerHTML = BROWSERS.map(b => '<option value="'+b.id+'">'+b.name+'</option>').join('');
+    onBrowserSel();
+  })();
 </script>
 </body>
 </html>
@@ -284,12 +369,15 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
 pub fn render_history_html(cfg: litebrowser_blood.config.AppConfig) -> str {
     let total_s = std.text.show(cfg.history.len())
     let rows = std.bytes.Bytes.new()
+    let hi: u64 = 0
     for h in cfg.history {
         let title = escape_html(h.title)
         let url = escape_html(h.url)
         let dom = escape_html(litebrowser_blood.config.extract_domain(h.url))
-        let blob = escape_html(std.text.ascii_lower_str("${h.title} ${h.url}"))
-        rows.push_str("<div class=\"item\" data-s=\"$blob\"><a href=\"$url\"><div class=\"t\">$title</div><div class=\"u\">$dom &mdash; $url</div></a></div>")
+        let blob = escape_html(std.text.ascii_lower_str("${h.title} $dom"))
+        let idx_s = std.text.show(hi)
+        rows.push_str("<div class=\"item\" data-s=\"$blob\"><a href=\"$url\" title=\"$url\"><div class=\"t\">$title</div><div class=\"u\">$dom &mdash; $url</div></a><button class=\"del\" title=\"Delete item\" onclick=\"delOne($idx_s)\">&times;</button></div>")
+        hi += 1
     }
     let rows_html = if cfg.history.is_empty() {
         "<div class=\"empty\">No browsing history yet.</div>"
@@ -302,19 +390,49 @@ pub fn render_history_html(cfg: litebrowser_blood.config.AppConfig) -> str {
 <style>
   :root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}
   body{background:#101016;color:#ececf4;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;padding:32px 20px;display:flex;justify-content:center}
-  .wrap{width:100%;max-width:780px;display:flex;flex-direction:column;gap:14px}
-  .top{display:flex;align-items:center;justify-content:space-between;gap:12px}
-  input{flex:1;background:#171822;border:1px solid #2d3042;color:#ececf4;border-radius:10px;padding:10px 14px;font-size:14px;outline:none}
-  .item{background:#171821;border:1px solid #262836;border-radius:10px;padding:12px 14px}
-  .item a{text-decoration:none;color:inherit;display:block}
-  .t{font-size:14px;font-weight:600}.u{font-size:12px;color:#8c8fa6;margin-top:3px;word-break:break-all}
+  .wrap{width:100%;max-width:820px;display:flex;flex-direction:column;gap:14px}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .clr{display:flex;align-items:center;gap:8px}
+  input{width:100%;background:#171822;border:1px solid #2d3042;color:#ececf4;border-radius:10px;padding:10px 14px;font-size:14px;outline:none}
+  select{background:#171822;border:1px solid #2d3042;color:#ececf4;border-radius:8px;padding:8px 10px;font-size:13px;outline:none}
+  button{background:#262838;border:1px solid #35384d;color:#ececf4;border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer}
+  button.danger{background:#c81b32;border-color:#c81b32;color:#fff;font-weight:600}
+  .item{background:#171821;border:1px solid #262836;border-radius:10px;padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;overflow:hidden}
+  .item a{text-decoration:none;color:inherit;display:block;flex:1;min-width:0;overflow:hidden}
+  .item .del{background:#2a1820;border:1px solid #4d2230;color:#ff8a96;padding:4px 9px;font-size:14px;border-radius:7px;flex-shrink:0}
+  .t{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .u{font-size:12px;color:#8c8fa6;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .empty{color:#8c8fa6;text-align:center;padding:40px}
-</style></head><body>
+</style>
+<script>
+  function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
+  function flt(q){ q=q.toLowerCase(); for(const el of document.querySelectorAll('.item')) el.style.display=el.dataset.s.includes(q)?'flex':'none'; }
+  function clearHist(){
+    const secs = parseInt(document.getElementById('clrRange').value, 10) || 0;
+    post({type:'clear_history', range_secs: secs});
+  }
+  function delOne(idx){
+    post({type:'delete_history_item', index: idx});
+  }
+</script>
+</head><body>
 <div class="wrap">
-  <div class="top"><h1>History ($total_s)</h1><input placeholder="Search history..." oninput="flt(this.value)"/></div>
+  <div class="top">
+    <h1>History ($total_s)</h1>
+    <div class="clr">
+      <select id="clrRange">
+        <option value="3600">Last 1 hour</option>
+        <option value="86400">Last 1 day</option>
+        <option value="259200">Last 3 days</option>
+        <option value="604800">Last 1 week</option>
+        <option value="0">All time</option>
+      </select>
+      <button class="danger" onclick="clearHist()">Delete History</button>
+    </div>
+  </div>
+  <input placeholder="Search history..." oninput="flt(this.value)"/>
   <div id="list" style="display:flex;flex-direction:column;gap:8px">$rows_html</div>
 </div>
-<script>function flt(q){q=q.toLowerCase();for(const el of document.querySelectorAll('.item'))el.style.display=el.dataset.s.includes(q)?'':'none';}</script>
 </body></html>
 """
 }

@@ -19,7 +19,6 @@
   - Borderless crimson dark theme with Horizontal Tabs & Draggable Vertical Sidebar Tabs (with 16th-tab suggestion banner).
   - **Draggable Tabs:** Live tab reordering (horizontal & vertical), tear-off to a new browser window at the drop cursor, and cross-window merge via `WM_COPYDATA`.
   - **Split View (`Ctrl+Shift+S`)** with draggable divider.
-  - **Workspaces** (`Daily` / `Dev` / `Media`, `Ctrl+1/2/3`) with 0-MB auto-discard on switch.
   - **Fuzzy Command Palette (`Ctrl+K`)**, real-time search suggestions dropdown with `Tab` completion (`Ctrl+L` / `Ctrl+E`), Find in Page (`Ctrl+F`), Bookmarks Bar (`Ctrl+Shift+B`), Downloads tracking with completion dot & shake animation, Auto-PiP with taskbar grouping.
   - **Zero-RAM GitHub Auto-Updater:** Checks `blood-v*` releases on startup (or manually in `lite://settings`), shows a silent update banner, verifies the PE header, and atomically swaps + relaunches.
   - Silent in-browser dark banners for downloads, site permissions, updates, and HTTPS password capture (zero Windows popups).

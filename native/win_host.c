@@ -34,7 +34,9 @@ extern int32_t  lb_is_dark_for_url(uint64_t h, const uint8_t *u_p, size_t u_n);
 extern int32_t  lb_toggle_dark_for_url(uint64_t h, const uint8_t *u_p, size_t u_n);
 extern int32_t  lb_is_adblock_for_url(uint64_t h, const uint8_t *u_p, size_t u_n);
 extern int32_t  lb_toggle_adblock_for_url(uint64_t h, const uint8_t *u_p, size_t u_n);
-extern int32_t  lb_record_history(uint64_t h, const uint8_t *t_p, size_t t_n, const uint8_t *u_p, size_t u_n);
+extern int32_t  lb_record_history(uint64_t h, const uint8_t *t_p, size_t t_n, const uint8_t *u_p, size_t u_n, uint64_t visited_at);
+extern uint64_t lb_clear_history(uint64_t h, uint64_t cutoff_secs);
+extern int32_t  lb_delete_history_index(uint64_t h, uint64_t idx);
 extern uint32_t lb_dark_init_script(uint8_t *out_p, size_t out_n);
 extern uint32_t lb_reader_mode_script(uint8_t *out_p, size_t out_n);
 extern uint32_t lb_password_capture_script(uint8_t *out_p, size_t out_n);
@@ -363,7 +365,7 @@ static void apply_app_identity(HWND hwnd) {
 #define WM_APP_VAULT_AUTH   (WM_APP + 66)
 #define WM_APP_UPDATE_STATE (WM_APP + 67)
 
-#define BLOOD_VERSION "0.1.1"
+#define BLOOD_VERSION "0.1.2"
 #define LBTB_MAGIC    0x4C425442UL
 
 enum {
@@ -373,7 +375,7 @@ enum {
     SC_ZOOM_IN, SC_ZOOM_OUT, SC_ZOOM_RESET, SC_BACK, SC_FWD,
     SC_SLEEP_BG, SC_DISCARD_BG, SC_TOGGLE_VERT, SC_TOGGLE_PIP, SC_TOGGLE_LOWRAM,
     SC_UPDATE_ADBLOCK, SC_TAB_SLEEP, SC_TAB_DISCARD, SC_TAB_DUP, SC_TAB_CLOSE_OTHERS,
-    SC_TOGGLE_SPLIT, SC_WS_0, SC_WS_1, SC_WS_2,
+    SC_TOGGLE_SPLIT,
     SC_SE_BASE = 200, SC_DL_OPEN_BASE = 300
 };
 
@@ -396,7 +398,7 @@ typedef enum {
     HIT_NONE = 0, HIT_TAB, HIT_TAB_CLOSE, HIT_NEW_TAB,
     HIT_WIN_MIN, HIT_WIN_MAX, HIT_WIN_CLOSE,
     HIT_BACK, HIT_FWD, HIT_RELOAD, HIT_ENGINE,
-    HIT_READER, HIT_DARK, HIT_ADBLOCK, HIT_STAR, HIT_DOWNLOADS, HIT_MENU, HIT_WORKSPACE,
+    HIT_READER, HIT_DARK, HIT_ADBLOCK, HIT_STAR, HIT_DOWNLOADS, HIT_MENU,
     HIT_BM_ITEM, HIT_FIND_PREV, HIT_FIND_NEXT, HIT_FIND_CLOSE,
     HIT_BANNER_OK, HIT_BANNER_NO, HIT_BANNER_NEVER
 } HitKind;
@@ -413,7 +415,6 @@ typedef struct {
     BOOL sleeping;
     BOOL discarded;
     BOOL ab_filter_attached;
-    int workspace;
     DWORD last_active;
     double zoom;
     int blocked_count;
@@ -444,7 +445,6 @@ typedef struct {
     UINT32 wv_pid;
     Tab tabs[MAX_TABS];
     int tab_count, active_tab, next_tab_id;
-    int active_workspace;
     int split_tab;
     double split_ratio;
     BOOL dragging_split;
@@ -572,6 +572,11 @@ static void spawn_update_check(BOOL manual, DWORD delay_ms);
 static void move_tab_index(int from, int to);
 static void tear_off_or_merge_tab(int idx, POINT screen_pt);
 
+static char *detect_browsers_json(void);
+static void import_browser_profile(void *wv, const char *id, BOOL do_bm, BOOL do_hist, BOOL do_pw);
+static int  import_bookmarks_html_text(const char *html);
+static int  import_passwords_csv_text(const char *csv);
+
 static void sync_omnibox(void) {
     if (g_app.active_tab < 0 || g_app.active_tab >= g_app.tab_count) return;
     const char *u = g_app.tabs[g_app.active_tab].url;
@@ -669,7 +674,7 @@ static char *winhttp_get_ex(const char *url_utf8, size_t max_bytes, size_t *out_
     uc.dwStructSize = sizeof(uc); uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) { free(wurl); return NULL; }
     free(wurl);
-    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
     if (!ses) return NULL;
     int rto = (max_bytes > 1024 * 1024) ? 20000 : 5000;
     WinHttpSetTimeouts(ses, 4000, 4000, 4000, rto);
@@ -974,9 +979,6 @@ static void refresh_palette(const char *q) {
     }
     static const struct { const char *lbl; int cmd; } ACTS[] = {
         { "Action: Toggle Split View (Ctrl+Shift+S)", SC_TOGGLE_SPLIT },
-        { "Action: Workspace - Daily (Ctrl+1)", SC_WS_0 },
-        { "Action: Workspace - Dev (Ctrl+2)", SC_WS_1 },
-        { "Action: Workspace - Media (Ctrl+3)", SC_WS_2 },
         { "Action: New Private Tab (Ctrl+Shift+N)", SC_NEW_PRIVATE },
         { "Action: Open Passwords Vault", SC_PASSWORDS },
         { "Action: Open History (Ctrl+H)", SC_HISTORY },
@@ -1042,9 +1044,12 @@ static void render_internal(int idx, const char *url) {
     uint64_t pw_count = 0;
     char *extra = NULL;
     if (strcmp(url, "lite://downloads") == 0) extra = serialize_downloads_json();
-    else if (strcmp(url, "lite://passwords") == 0 || strcmp(url, "lite://settings") == 0) extra = load_vault_redacted_json(&pw_count);
-    else extra = _strdup("[]");
-    size_t cap = 256 * 1024; uint8_t *buf = (uint8_t *)malloc(cap);
+    else if (strcmp(url, "lite://passwords") == 0) extra = load_vault_redacted_json(&pw_count);
+    else if (strcmp(url, "lite://settings") == 0) {
+        char *tmp = load_vault_redacted_json(&pw_count); free(tmp);
+        extra = detect_browsers_json();
+    } else extra = _strdup("[]");
+    size_t cap = 2 * 1024 * 1024; uint8_t *buf = (uint8_t *)malloc(cap);
     uint32_t n = lb_render_internal_page(g_app.brain, (const uint8_t *)url, strlen(url), (const uint8_t *)extra, strlen(extra), pw_count, buf, cap - 1);
     buf[n] = 0; wchar_t *whtml = utf8_to_wstr((const char *)buf, (int)n);
     void **vt = *(void ***)t->webview;
@@ -1096,9 +1101,6 @@ static HRESULT on_accelerator_key(void *ctx, void *sender, void *args) {
     else if (ctrl && !shift && !alt && vk == 'J') sc_id = SC_DOWNLOADS;
     else if (ctrl && shift && !alt && vk == 'B') sc_id = SC_BOOKMARKS_BAR;
     else if (ctrl && shift && !alt && vk == 'S') sc_id = SC_TOGGLE_SPLIT;
-    else if (ctrl && !shift && !alt && vk == '1') sc_id = SC_WS_0;
-    else if (ctrl && !shift && !alt && vk == '2') sc_id = SC_WS_1;
-    else if (ctrl && !shift && !alt && vk == '3') sc_id = SC_WS_2;
     else if ((ctrl && !shift && !alt && vk == 'K') || (ctrl && shift && !alt && vk == 'P')) sc_id = SC_COMMAND_PALETTE;
     else if (ctrl && !shift && alt && vk == 'R') sc_id = SC_READER;
     else if (ctrl && !shift && !alt && vk == VK_OEM_PLUS) sc_id = SC_ZOOM_IN;
@@ -1196,6 +1198,97 @@ static HRESULT on_navigation_starting(void *ctx, void *sender, void *args) {
     return S_OK;
 }
 
+static uint64_t now_unix_secs(void) {
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui; ui.LowPart = ft.dwLowDateTime; ui.HighPart = ft.dwHighDateTime;
+    return (ui.QuadPart >= 116444736000000000ULL) ? ((ui.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0;
+}
+
+static BOOL json_get_str(const char *json, const char *key, char *out, size_t cap);
+
+static void extract_host_lower(const char *url, char *out, size_t cap) {
+    out[0] = 0; if (!url) return;
+    const char *p = strstr(url, "://"); p = p ? p + 3 : url;
+    size_t i = 0;
+    while (*p && *p != '/' && *p != ':' && *p != '?' && *p != '#' && i + 1 < cap) {
+        char c = *p++;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        out[i++] = c;
+    }
+    out[i] = 0;
+}
+
+static BOOL host_matches_vault(const char *page_host, const char *entry_host) {
+    if (!page_host[0] || !entry_host[0]) return FALSE;
+    if (strcmp(page_host, entry_host) == 0) return TRUE;
+    // Strip leading www.
+    const char *ph = (strncmp(page_host, "www.", 4) == 0) ? page_host + 4 : page_host;
+    const char *eh = (strncmp(entry_host, "www.", 4) == 0) ? entry_host + 4 : entry_host;
+    if (strcmp(ph, eh) == 0) return TRUE;
+    // Allow subdomain match (e.g. accounts.google.com matches google.com)
+    size_t pl = strlen(ph), el = strlen(eh);
+    if (pl > el && ph[pl - el - 1] == '.' && strcmp(ph + pl - el, eh) == 0) return TRUE;
+    return FALSE;
+}
+
+static void js_escape_str(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 4 < cap; i++) {
+        char c = in[i];
+        if (c == '\\' || c == '"' || c == '\'') out[j++] = '\\';
+        if (c == '\n') { out[j++] = '\\'; out[j++] = 'n'; }
+        else if (c == '\r') { out[j++] = '\\'; out[j++] = 'r'; }
+        else out[j++] = c;
+    }
+    out[j] = 0;
+}
+
+static void autofill_passwords_for_tab(int idx, const char *url) {
+    if (idx < 0 || idx >= g_app.tab_count || g_app.tabs[idx].is_private || !g_app.tabs[idx].webview) return;
+    if (strncmp(url, "https://", 8) != 0) return;
+    char page_host[256]; extract_host_lower(url, page_host, sizeof(page_host));
+    if (!page_host[0]) return;
+    uint64_t cnt = 0; char *raw = load_vault_json(&cnt);
+    if (!raw) return;
+    char best_user[256] = {0}, best_pass[256] = {0};
+    BOOL found = FALSE;
+    const char *p = raw;
+    while ((p = strchr(p, '{')) != NULL) {
+        const char *end = strchr(p, '}'); if (!end) break;
+        size_t len = (size_t)(end - p + 1);
+        if (len < 2048) {
+            char chunk[2048]; memcpy(chunk, p, len); chunk[len] = 0;
+            char eu[1024] = {0};
+            if (json_get_str(chunk, "url", eu, sizeof(eu))) {
+                char eh[256]; extract_host_lower(eu, eh, sizeof(eh));
+                if (host_matches_vault(page_host, eh)) {
+                    json_get_str(chunk, "username", best_user, sizeof(best_user));
+                    json_get_str(chunk, "password", best_pass, sizeof(best_pass));
+                    if (best_pass[0]) { found = TRUE; break; }
+                }
+            }
+        }
+        p = end + 1;
+    }
+    SecureZeroMemory(raw, strlen(raw)); free(raw);
+    if (!found) return;
+    char eu_js[600], ep_js[600];
+    js_escape_str(best_user, eu_js, sizeof(eu_js));
+    js_escape_str(best_pass, ep_js, sizeof(ep_js));
+    SecureZeroMemory(best_pass, sizeof(best_pass));
+    char js[2048];
+    _snprintf(js, sizeof(js),
+        "(function(){const u=\"%s\",p=\"%s\";const setV=(el,v)=>{if(!el||el.value)return;const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');if(d&&d.set)d.set.call(el,v);else el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};"
+        "const fill=()=>{const pws=document.querySelectorAll('input[type=\"password\"]:not([disabled])');if(!pws.length)return false;for(const pw of pws){setV(pw,p);const form=pw.closest('form')||document;const us=form.querySelector('input[type=\"email\"],input[name*=\"user\" i],input[name*=\"email\" i],input[name*=\"login\" i],input[type=\"text\"]');if(us&&u)setV(us,u);}return true;};"
+        "if(!fill())setTimeout(fill,800);})();",
+        eu_js, ep_js);
+    wchar_t *wjs = utf8_to_wstr(js, -1);
+    void **wvt = *(void ***)g_app.tabs[idx].webview;
+    ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))wvt[29])(g_app.tabs[idx].webview, wjs, NULL);
+    SecureZeroMemory(wjs, (wcslen(wjs) + 1) * sizeof(wchar_t)); free(wjs);
+    SecureZeroMemory(js, sizeof(js)); SecureZeroMemory(ep_js, sizeof(ep_js));
+}
+
 static HRESULT on_navigation_completed(void *ctx, void *sender, void *args) {
     (void)args; int idx = find_tab_by_id(((TabCtx *)ctx)->tab_id); if (idx < 0) return S_OK;
     void **wvt = *(void ***)sender; LPWSTR wsrc = NULL;
@@ -1204,9 +1297,10 @@ static HRESULT on_navigation_completed(void *ctx, void *sender, void *args) {
         if (strcmp(src, "about:blank") != 0 && strncmp(src, "data:", 5) != 0) {
             strncpy(g_app.tabs[idx].url, src, sizeof(g_app.tabs[idx].url) - 1);
             if (!g_app.tabs[idx].is_private) {
-                lb_record_history(g_app.brain, (const uint8_t *)g_app.tabs[idx].title, strlen(g_app.tabs[idx].title), (const uint8_t *)src, strlen(src));
+                lb_record_history(g_app.brain, (const uint8_t *)g_app.tabs[idx].title, strlen(g_app.tabs[idx].title), (const uint8_t *)src, strlen(src), now_unix_secs());
             }
             if (idx == g_app.active_tab) sync_omnibox();
+            autofill_passwords_for_tab(idx, src);
         }
         free(src);
     }
@@ -1278,6 +1372,7 @@ static HRESULT on_permission_requested(void *ctx, void *sender, void *args) {
 }
 
 typedef struct { int dl_idx; } DlCtx;
+static DWORD g_last_dl_render_ms = 0;
 static HRESULT on_dl_progress(void *ctx, void *op, void *a2) {
     (void)a2; int di = ((DlCtx *)ctx)->dl_idx;
     if (di < 0 || di >= g_app.dl_count || !op) return S_OK;
@@ -1289,16 +1384,27 @@ static HRESULT on_dl_progress(void *ctx, void *op, void *a2) {
     g_app.downloads[di].received = rec > 0 ? (uint64_t)rec : 0;
     g_app.downloads[di].total = tot > 0 ? (uint64_t)tot : 0;
     BOOL was_done = (strcmp(g_app.downloads[di].state, "completed") == 0);
+    BOOL state_changed = FALSE;
     if (st == 2 || (tot > 0 && rec >= tot)) {
         strcpy(g_app.downloads[di].state, "completed");
         if (!was_done) {
+            state_changed = TRUE;
             g_app.dl_unread_dot = TRUE;
             g_app.dl_shake_start = GetTickCount();
             SetTimer(g_app.hwnd, TIMER_DL_SHAKE, 16, NULL);
             set_toast("Download completed");
         }
-    } else if (st == 1 && !was_done) strcpy(g_app.downloads[di].state, "interrupted");
-    if (g_app.active_tab >= 0 && strcmp(g_app.tabs[g_app.active_tab].url, "lite://downloads") == 0) render_internal(g_app.active_tab, "lite://downloads");
+    } else if (st == 1 && !was_done) {
+        strcpy(g_app.downloads[di].state, "interrupted");
+        state_changed = TRUE;
+    }
+    DWORD now = GetTickCount();
+    if (g_app.active_tab >= 0 && strcmp(g_app.tabs[g_app.active_tab].url, "lite://downloads") == 0) {
+        if (state_changed || (now - g_last_dl_render_ms >= 250)) {
+            g_last_dl_render_ms = now;
+            render_internal(g_app.active_tab, "lite://downloads");
+        }
+    }
     repaint(); return S_OK;
 }
 
@@ -1391,6 +1497,17 @@ static BOOL json_get_str(const char *json, const char *key, char *out, size_t ca
     out[i] = 0; return TRUE;
 }
 
+static void notify_settings_popup(void *wv, const char *msg, BOOL ok, int pw_count) {
+    if (!wv || !msg) return;
+    char esc[512]; js_escape_str(msg, esc, sizeof(esc));
+    char js[640];
+    _snprintf(js, sizeof(js), "window.__liteNotify && window.__liteNotify(\"%s\", %s, %d);", esc, ok ? "true" : "false", pw_count);
+    wchar_t *wjs = utf8_to_wstr(js, -1);
+    void **wvt = *(void ***)wv;
+    ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))wvt[29])(wv, wjs, NULL);
+    free(wjs);
+}
+
 static void import_netscape_cookies_into_webview(void *wv, const char *raw) {
     if (!wv || !raw || !raw[0]) { set_toast("No cookies provided"); return; }
     void *wv2 = NULL;
@@ -1447,10 +1564,11 @@ static void import_netscape_cookies_into_webview(void *wv, const char *raw) {
             }
             free(tsv);
             char msg[96];
-            if (imported > 0 && failed == 0) _snprintf(msg, sizeof(msg), "Imported %d cookies", imported);
+            if (imported > 0 && failed == 0) _snprintf(msg, sizeof(msg), "Imported %d cookies successfully!", imported);
             else if (imported > 0) _snprintf(msg, sizeof(msg), "Imported %d cookies (%d skipped)", imported, failed);
             else _snprintf(msg, sizeof(msg), "No valid Netscape cookies found");
             set_toast(msg);
+            notify_settings_popup(wv, msg, imported > 0, -1);
         }
         com_release(cm);
     }
@@ -1730,10 +1848,390 @@ static void tear_off_or_merge_tab(int idx, POINT screen_pt) {
     }
 }
 
+// ============================================================================
+// Auto Profile Importer (Chrome, Edge, Brave, Opera/GX, Vivaldi, Firefox, LiteBrowser RS)
+// + HTML Bookmarks & CSV Passwords Importers (using built-in winsqlite3.dll)
+// ============================================================================
+static BOOL path_exists_w(const wchar_t *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+
+static BOOL find_firefox_profile_dir(wchar_t *out, size_t cap) {
+    wchar_t roaming[MAX_PATH] = {0}; GetEnvironmentVariableW(L"APPDATA", roaming, MAX_PATH);
+    if (!roaming[0]) return FALSE;
+    wchar_t pat[MAX_PATH]; _snwprintf(pat, MAX_PATH, L"%ls\\Mozilla\\Firefox\\Profiles\\*", roaming);
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL found = FALSE;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != L'.') {
+            wchar_t cand[MAX_PATH], places[MAX_PATH];
+            _snwprintf(cand, MAX_PATH, L"%ls\\Mozilla\\Firefox\\Profiles\\%ls", roaming, fd.cFileName);
+            _snwprintf(places, MAX_PATH, L"%ls\\places.sqlite", cand);
+            if (path_exists_w(places)) {
+                if (!found || wcsstr(fd.cFileName, L"default-release") != NULL) {
+                    wcsncpy(out, cand, cap - 1); out[cap - 1] = 0; found = TRUE;
+                }
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+static BOOL get_browser_profile_dir(const char *id, wchar_t *out, size_t cap, int *kind_out) {
+    wchar_t local[MAX_PATH] = {0}, roaming[MAX_PATH] = {0};
+    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    GetEnvironmentVariableW(L"APPDATA", roaming, MAX_PATH);
+    if (strcmp(id, "chrome") == 0)       { _snwprintf(out, cap, L"%ls\\Google\\Chrome\\User Data\\Default", local); *kind_out = 1; return TRUE; }
+    if (strcmp(id, "edge") == 0)         { _snwprintf(out, cap, L"%ls\\Microsoft\\Edge\\User Data\\Default", local); *kind_out = 1; return TRUE; }
+    if (strcmp(id, "brave") == 0)        { _snwprintf(out, cap, L"%ls\\BraveSoftware\\Brave-Browser\\User Data\\Default", local); *kind_out = 1; return TRUE; }
+    if (strcmp(id, "vivaldi") == 0)      { _snwprintf(out, cap, L"%ls\\Vivaldi\\User Data\\Default", local); *kind_out = 1; return TRUE; }
+    if (strcmp(id, "opera") == 0)        { _snwprintf(out, cap, L"%ls\\Opera Software\\Opera Stable", roaming); *kind_out = 1; return TRUE; }
+    if (strcmp(id, "operagx") == 0)      { _snwprintf(out, cap, L"%ls\\Opera Software\\Opera GX Stable", roaming); *kind_out = 1; return TRUE; }
+    if (strcmp(id, "firefox") == 0)      { *kind_out = 2; return find_firefox_profile_dir(out, cap); }
+    if (strcmp(id, "litebrowser_rs") == 0) { _snwprintf(out, cap, L"%ls\\LiteBrowserRS", roaming); *kind_out = 3; return TRUE; }
+    return FALSE;
+}
+
+static char *detect_browsers_json(void) {
+    static const struct { const char *id; const char *name; } CANDS[] = {
+        { "chrome", "Google Chrome" }, { "edge", "Microsoft Edge" }, { "brave", "Brave" },
+        { "opera", "Opera" }, { "operagx", "Opera GX" }, { "vivaldi", "Vivaldi" },
+        { "firefox", "Mozilla Firefox" }, { "litebrowser_rs", "LiteBrowser RS" }
+    };
+    size_t cap = 2048, len = 0; char *out = (char *)malloc(cap); out[len++] = '[';
+    int added = 0;
+    for (int i = 0; i < 8; i++) {
+        wchar_t dir[MAX_PATH] = {0}; int kind = 0;
+        if (!get_browser_profile_dir(CANDS[i].id, dir, MAX_PATH, &kind)) continue;
+        BOOL ok = FALSE, has_pw = FALSE;
+        wchar_t p1[MAX_PATH], p2[MAX_PATH];
+        if (kind == 1) {
+            _snwprintf(p1, MAX_PATH, L"%ls\\Bookmarks", dir);
+            _snwprintf(p2, MAX_PATH, L"%ls\\History", dir);
+            ok = path_exists_w(p1) || path_exists_w(p2);
+        } else if (kind == 2) {
+            _snwprintf(p1, MAX_PATH, L"%ls\\places.sqlite", dir);
+            ok = path_exists_w(p1);
+        } else if (kind == 3) {
+            _snwprintf(p1, MAX_PATH, L"%ls\\config.json", dir);
+            _snwprintf(p2, MAX_PATH, L"%ls\\vault.bin", dir);
+            has_pw = path_exists_w(p2);
+            ok = path_exists_w(p1) || has_pw;
+        }
+        if (ok) {
+            char entry[256];
+            _snprintf(entry, sizeof(entry), "%s{\"id\":\"%s\",\"name\":\"%s\",\"has_pw\":%s}",
+                added > 0 ? "," : "", CANDS[i].id, CANDS[i].name, has_pw ? "true" : "false");
+            size_t el = strlen(entry);
+            if (len + el + 4 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            memcpy(out + len, entry, el); len += el; added++;
+        }
+    }
+    out[len++] = ']'; out[len] = 0;
+    return out;
+}
+
+static void add_bookmark_if_missing(const char *title, const char *url) {
+    if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) return;
+    if (!lb_is_bookmarked(g_app.brain, (const uint8_t *)url, strlen(url))) {
+        const char *t = (title && title[0]) ? title : url;
+        lb_toggle_bookmark(g_app.brain, (const uint8_t *)t, strlen(t), (const uint8_t *)url, strlen(url));
+    }
+}
+
+static char *read_file_utf8_w(const wchar_t *path, size_t max_sz) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(f, NULL);
+    if (sz == INVALID_FILE_SIZE || sz == 0 || sz > max_sz) { CloseHandle(f); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { CloseHandle(f); return NULL; }
+    DWORD rd = 0; ReadFile(f, buf, sz, &rd, NULL); buf[rd] = 0;
+    CloseHandle(f); return buf;
+}
+
+static int import_chromium_bookmarks_file(const wchar_t *path) {
+    char *json = read_file_utf8_w(path, 8 * 1024 * 1024);
+    if (!json) return 0;
+    int count = 0;
+    const char *p = json;
+    while ((p = strstr(p, "\"type\"")) != NULL) {
+        const char *colon = strchr(p + 6, ':');
+        if (!colon) break;
+        const char *q = colon + 1; while (*q == ' ' || *q == '\t') q++;
+        if (strncmp(q, "\"url\"", 5) == 0) {
+            const char *obj_start = p;
+            while (obj_start > json && *obj_start != '{') obj_start--;
+            const char *obj_end = strchr(q, '}');
+            if (obj_end) {
+                size_t olen = (size_t)(obj_end - obj_start + 1);
+                if (olen < 4096) {
+                    char chunk[4096]; memcpy(chunk, obj_start, olen); chunk[olen] = 0;
+                    char title[256] = {0}, url[2048] = {0};
+                    // Extract "name" and "url" allowing optional spaces after ':'
+                    const char *np = strstr(chunk, "\"name\"");
+                    if (np) { const char *c = strchr(np + 6, '"'); if (c) { c++; size_t i = 0; while (*c && *c != '"' && i + 1 < sizeof(title)) { if (*c == '\\' && c[1]) c++; title[i++] = *c++; } title[i] = 0; } }
+                    const char *up = strstr(chunk, "\"url\"");
+                    if (up) { const char *c = strchr(up + 5, '"'); if (c) { c++; size_t i = 0; while (*c && *c != '"' && i + 1 < sizeof(url)) { if (*c == '\\' && c[1]) c++; url[i++] = *c++; } url[i] = 0; } }
+                    if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0) {
+                        add_bookmark_if_missing(title, url);
+                        count++;
+                    }
+                }
+            }
+        }
+        p = q + 1;
+    }
+    free(json);
+    return count;
+}
+
+typedef int (__cdecl *PFN_sqlite3_open_v2)(const char *, void **, int, const char *);
+typedef int (__cdecl *PFN_sqlite3_prepare_v2)(void *, const char *, int, void **, const char **);
+typedef int (__cdecl *PFN_sqlite3_step)(void *);
+typedef const unsigned char *(__cdecl *PFN_sqlite3_column_text)(void *, int);
+typedef int (__cdecl *PFN_sqlite3_finalize)(void *);
+typedef int (__cdecl *PFN_sqlite3_close)(void *);
+
+static int import_sqlite_rows(const wchar_t *src_db, const char *sql, BOOL is_bookmark) {
+    if (!path_exists_w(src_db)) return 0;
+    wchar_t tmp_dir[MAX_PATH] = {0}, tmp_db[MAX_PATH] = {0};
+    GetTempPathW(MAX_PATH, tmp_dir);
+    _snwprintf(tmp_db, MAX_PATH, L"%lslbb_imp_%lu.sqlite", tmp_dir, (unsigned long)GetTickCount());
+    if (!CopyFileW(src_db, tmp_db, FALSE)) return 0;
+    HMODULE mod = LoadLibraryW(L"winsqlite3.dll");
+    if (!mod) { DeleteFileW(tmp_db); return 0; }
+    PFN_sqlite3_open_v2     fn_open  = (PFN_sqlite3_open_v2)GetProcAddress(mod, "sqlite3_open_v2");
+    PFN_sqlite3_prepare_v2  fn_prep  = (PFN_sqlite3_prepare_v2)GetProcAddress(mod, "sqlite3_prepare_v2");
+    PFN_sqlite3_step        fn_step  = (PFN_sqlite3_step)GetProcAddress(mod, "sqlite3_step");
+    PFN_sqlite3_column_text fn_text  = (PFN_sqlite3_column_text)GetProcAddress(mod, "sqlite3_column_text");
+    PFN_sqlite3_finalize    fn_fin   = (PFN_sqlite3_finalize)GetProcAddress(mod, "sqlite3_finalize");
+    PFN_sqlite3_close       fn_close = (PFN_sqlite3_close)GetProcAddress(mod, "sqlite3_close");
+    int count = 0;
+    if (fn_open && fn_prep && fn_step && fn_text && fn_fin && fn_close) {
+        char *db_utf8 = wstr_to_utf8(tmp_db);
+        void *db = NULL;
+        if (fn_open(db_utf8, &db, 1 /* SQLITE_OPEN_READONLY */, NULL) == 0 && db) {
+            void *stmt = NULL;
+            if (fn_prep(db, sql, -1, &stmt, NULL) == 0 && stmt) {
+                while (fn_step(stmt) == 100 /* SQLITE_ROW */) {
+                    const char *t = (const char *)fn_text(stmt, 0);
+                    const char *u = (const char *)fn_text(stmt, 1);
+                    if (u && (strncmp(u, "http://", 7) == 0 || strncmp(u, "https://", 8) == 0)) {
+                        const char *title = (t && t[0]) ? t : u;
+                        if (is_bookmark) add_bookmark_if_missing(title, u);
+                        else lb_record_history(g_app.brain, (const uint8_t *)title, strlen(title), (const uint8_t *)u, strlen(u), now_unix_secs());
+                        count++;
+                    }
+                }
+                fn_fin(stmt);
+            }
+            fn_close(db);
+        }
+        free(db_utf8);
+    }
+    FreeLibrary(mod);
+    DeleteFileW(tmp_db);
+    return count;
+}
+
+static int import_litebrowser_rs_vault(const wchar_t *vault_path) {
+    HANDLE f = CreateFileW(vault_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(f, NULL);
+    if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 4 * 1024 * 1024) { CloseHandle(f); return 0; }
+    BYTE *enc = (BYTE *)malloc(sz); DWORD rd = 0;
+    ReadFile(f, enc, sz, &rd, NULL); CloseHandle(f);
+    DATA_BLOB in_b = { rd, enc }, out_b = { 0, NULL };
+    int count = 0;
+    if (CryptUnprotectData(&in_b, NULL, NULL, NULL, NULL, 0, &out_b)) {
+        char *json = (char *)malloc(out_b.cbData + 1);
+        memcpy(json, out_b.pbData, out_b.cbData); json[out_b.cbData] = 0;
+        SecureZeroMemory(out_b.pbData, out_b.cbData); LocalFree(out_b.pbData);
+        const char *p = json;
+        while ((p = strchr(p, '{')) != NULL) {
+            const char *end = strchr(p, '}'); if (!end) break;
+            size_t len = (size_t)(end - p + 1);
+            if (len < 2048) {
+                char chunk[2048]; memcpy(chunk, p, len); chunk[len] = 0;
+                char name[256] = {0}, url[1024] = {0}, user[256] = {0}, pass[256] = {0};
+                json_get_str(chunk, "name", name, sizeof(name));
+                json_get_str(chunk, "url", url, sizeof(url));
+                json_get_str(chunk, "username", user, sizeof(user));
+                json_get_str(chunk, "password", pass, sizeof(pass));
+                if (url[0] && pass[0]) {
+                    vault_add_entry(name[0] ? name : url, url, user, pass);
+                    count++;
+                }
+                SecureZeroMemory(pass, sizeof(pass));
+            }
+            p = end + 1;
+        }
+        SecureZeroMemory(json, out_b.cbData); free(json);
+    }
+    free(enc);
+    return count;
+}
+
+static void import_browser_profile(void *wv, const char *id, BOOL do_bm, BOOL do_hist, BOOL do_pw) {
+    wchar_t dir[MAX_PATH] = {0}; int kind = 0;
+    if (!get_browser_profile_dir(id, dir, MAX_PATH, &kind)) {
+        set_toast("Browser profile not found");
+        notify_settings_popup(wv, "Browser profile not found", FALSE, -1);
+        return;
+    }
+    int bm_n = 0, hi_n = 0, pw_n = 0;
+    wchar_t p[MAX_PATH];
+    if (kind == 1) {
+        if (do_bm) { _snwprintf(p, MAX_PATH, L"%ls\\Bookmarks", dir); bm_n = import_chromium_bookmarks_file(p); }
+        if (do_hist) { _snwprintf(p, MAX_PATH, L"%ls\\History", dir); hi_n = import_sqlite_rows(p, "SELECT title, url FROM urls ORDER BY last_visit_time DESC LIMIT 300", FALSE); }
+    } else if (kind == 2) {
+        _snwprintf(p, MAX_PATH, L"%ls\\places.sqlite", dir);
+        if (do_bm) bm_n = import_sqlite_rows(p, "SELECT b.title, p.url FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id WHERE b.type = 1", TRUE);
+        if (do_hist) hi_n = import_sqlite_rows(p, "SELECT title, url FROM moz_places WHERE visit_count > 0 ORDER BY last_visit_date DESC LIMIT 300", FALSE);
+    } else if (kind == 3) {
+        if (do_bm || do_hist) {
+            _snwprintf(p, MAX_PATH, L"%ls\\config.json", dir);
+            char *cfg = read_file_utf8_w(p, 8 * 1024 * 1024);
+            if (cfg) {
+                if (do_bm) {
+                    const char *bp = strstr(cfg, "\"bookmarks\"");
+                    const char *bend = bp ? strchr(bp, ']') : NULL;
+                    if (bp && bend) {
+                        const char *q = bp;
+                        while ((q = strchr(q, '{')) != NULL && q < bend) {
+                            const char *e = strchr(q, '}'); if (!e || e > bend) break;
+                            size_t l = (size_t)(e - q + 1);
+                            if (l < 2048) { char ch[2048]; memcpy(ch, q, l); ch[l] = 0; char t[256] = {0}, u[1024] = {0}; json_get_str(ch, "title", t, sizeof(t)); json_get_str(ch, "url", u, sizeof(u)); if (u[0]) { add_bookmark_if_missing(t, u); bm_n++; } }
+                            q = e + 1;
+                        }
+                    }
+                }
+                if (do_hist) {
+                    const char *hp = strstr(cfg, "\"history\"");
+                    const char *hend = hp ? strchr(hp, ']') : NULL;
+                    if (hp && hend) {
+                        const char *q = hp;
+                        while ((q = strchr(q, '{')) != NULL && q < hend) {
+                            const char *e = strchr(q, '}'); if (!e || e > hend) break;
+                            size_t l = (size_t)(e - q + 1);
+                            if (l < 2048) { char ch[2048]; memcpy(ch, q, l); ch[l] = 0; char t[256] = {0}, u[1024] = {0}; json_get_str(ch, "title", t, sizeof(t)); json_get_str(ch, "url", u, sizeof(u)); if (u[0]) { lb_record_history(g_app.brain, (const uint8_t *)(t[0] ? t : u), strlen(t[0] ? t : u), (const uint8_t *)u, strlen(u), now_unix_secs()); hi_n++; } }
+                            q = e + 1;
+                        }
+                    }
+                }
+                free(cfg);
+            }
+        }
+        if (do_pw) { _snwprintf(p, MAX_PATH, L"%ls\\vault.bin", dir); pw_n = import_litebrowser_rs_vault(p); }
+    }
+    refresh_bookmarks_bar(); layout_ui(); repaint();
+    uint64_t pw_total = 0; char *tmp_v = load_vault_redacted_json(&pw_total); free(tmp_v);
+    char msg[128];
+    if (bm_n + hi_n + pw_n > 0)
+        _snprintf(msg, sizeof(msg), "Imported %d bookmarks, %d history, %d passwords!", bm_n, hi_n, pw_n);
+    else
+        _snprintf(msg, sizeof(msg), "No new data found to import from that profile");
+    set_toast(msg);
+    notify_settings_popup(wv, msg, (bm_n + hi_n + pw_n) > 0, (int)pw_total);
+}
+
+static int import_bookmarks_html_text(const char *html) {
+    int count = 0;
+    const char *p = html;
+    while (*p) {
+        if ((p[0] == '<') && (p[1] == 'a' || p[1] == 'A') && (p[2] == ' ' || p[2] == '\t')) {
+            const char *gt = strchr(p, '>'); if (!gt) break;
+            const char *href = p;
+            while (href < gt) {
+                if (_strnicmp(href, "href=\"", 6) == 0) {
+                    href += 6;
+                    const char *q2 = strchr(href, '"');
+                    if (q2 && q2 < gt) {
+                        char url[1024] = {0}, title[256] = {0};
+                        size_t ul = (size_t)(q2 - href); if (ul >= sizeof(url)) ul = sizeof(url) - 1;
+                        memcpy(url, href, ul); url[ul] = 0;
+                        const char *cl = gt + 1;
+                        size_t ti = 0;
+                        while (*cl && *cl != '<' && ti + 1 < sizeof(title)) title[ti++] = *cl++;
+                        title[ti] = 0;
+                        if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0) {
+                            add_bookmark_if_missing(title, url); count++;
+                        }
+                    }
+                    break;
+                }
+                href++;
+            }
+            p = gt + 1;
+        } else p++;
+    }
+    refresh_bookmarks_bar(); layout_ui(); repaint();
+    return count;
+}
+
+static const char *csv_next_field(const char *p, char *out, size_t cap, BOOL *eol) {
+    *eol = FALSE; size_t i = 0;
+    if (*p == '"') {
+        p++;
+        while (*p) {
+            if (*p == '"' && p[1] == '"') { if (i + 1 < cap) out[i++] = '"'; p += 2; }
+            else if (*p == '"') { p++; break; }
+            else { if (i + 1 < cap) out[i++] = *p; p++; }
+        }
+        while (*p && *p != ',' && *p != '\n' && *p != '\r') p++;
+    } else {
+        while (*p && *p != ',' && *p != '\n' && *p != '\r') { if (i + 1 < cap) out[i++] = *p; p++; }
+    }
+    out[i] = 0;
+    if (*p == ',') p++;
+    else { *eol = TRUE; while (*p == '\r' || *p == '\n') p++; }
+    return p;
+}
+
+static int import_passwords_csv_text(const char *csv) {
+    const char *p = csv;
+    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+    int col_name = -1, col_url = -1, col_user = -1, col_pass = -1;
+    // Parse header row
+    for (int col = 0; *p && col < 16; col++) {
+        char f[64] = {0}; BOOL eol = FALSE;
+        p = csv_next_field(p, f, sizeof(f), &eol);
+        if (_stricmp(f, "name") == 0 || _stricmp(f, "title") == 0) col_name = col;
+        else if (_stricmp(f, "url") == 0 || _stricmp(f, "origin") == 0 || _stricmp(f, "login_uri") == 0 || _stricmp(f, "website") == 0) col_url = col;
+        else if (_stricmp(f, "username") == 0 || _stricmp(f, "login_username") == 0 || _stricmp(f, "user") == 0 || _stricmp(f, "email") == 0) col_user = col;
+        else if (_stricmp(f, "password") == 0 || _stricmp(f, "login_password") == 0) col_pass = col;
+        if (eol) break;
+    }
+    if (col_url < 0 || col_pass < 0) return 0;
+    int count = 0;
+    while (*p) {
+        char name[256] = {0}, url[1024] = {0}, user[256] = {0}, pass[256] = {0}, f[1024] = {0};
+        for (int col = 0; *p && col < 16; col++) {
+            BOOL eol = FALSE;
+            p = csv_next_field(p, f, sizeof(f), &eol);
+            if (col == col_name) strncpy(name, f, sizeof(name) - 1);
+            else if (col == col_url) strncpy(url, f, sizeof(url) - 1);
+            else if (col == col_user) strncpy(user, f, sizeof(user) - 1);
+            else if (col == col_pass) strncpy(pass, f, sizeof(pass) - 1);
+            if (eol) break;
+        }
+        if (url[0] && pass[0]) {
+            vault_add_entry(name[0] ? name : url, url, user, pass);
+            count++;
+        }
+        SecureZeroMemory(pass, sizeof(pass));
+    }
+    return count;
+}
+
 static HRESULT on_web_message(void *ctx, void *sender, void *args) {
     int idx = find_tab_by_id(((TabCtx *)ctx)->tab_id); if (idx < 0 || !args) return S_OK;
     void **avt = *(void ***)args; LPWSTR wmsg = NULL;
-    if (FAILED(((HRESULT (STDMETHODCALLTYPE *)(void *, LPWSTR *))avt[4])(args, &wmsg)) || !wmsg) return S_OK;
+    // ICoreWebView2WebMessageReceivedEventArgs: 4 = WebMessageAsJson, 5 = TryGetWebMessageAsString
+    if (FAILED(((HRESULT (STDMETHODCALLTYPE *)(void *, LPWSTR *))avt[5])(args, &wmsg)) || !wmsg) {
+        if (FAILED(((HRESULT (STDMETHODCALLTYPE *)(void *, LPWSTR *))avt[4])(args, &wmsg)) || !wmsg) return S_OK;
+    }
     char *msg = wstr_to_utf8(wmsg); CoTaskMemFree(wmsg);
 
     char type[64] = {0};
@@ -1777,12 +2275,63 @@ static HRESULT on_web_message(void *ctx, void *sender, void *args) {
         char *raw = (char *)malloc(cap);
         if (raw) {
             if (json_get_str(msg, "text", raw, cap)) import_netscape_cookies_into_webview(sender, raw);
-            free(raw);
+            SecureZeroMemory(raw, cap); free(raw);
         }
     } else if (strcmp(type, "import_cookies_file") == 0) {
         PostMessageW(g_app.hwnd, WM_APP_IMPORT_COOKIES_FILE, (WPARAM)g_app.tabs[idx].id, 0);
+    } else if (strcmp(type, "import_browser_profile") == 0) {
+        char bid[64] = {0};
+        if (json_get_str(msg, "id", bid, sizeof(bid))) {
+            BOOL do_bm = strstr(msg, "\"bookmarks\":true") != NULL;
+            BOOL do_hi = strstr(msg, "\"history\":true") != NULL;
+            BOOL do_pw = strstr(msg, "\"passwords\":true") != NULL;
+            import_browser_profile(sender, bid, do_bm, do_hi, do_pw);
+        }
+    } else if (strcmp(type, "import_bookmarks_html") == 0) {
+        size_t cap = strlen(msg) + 1; char *raw = (char *)malloc(cap);
+        if (raw) {
+            if (json_get_str(msg, "text", raw, cap)) {
+                int n = import_bookmarks_html_text(raw);
+                char tb[96];
+                if (n > 0) _snprintf(tb, sizeof(tb), "Imported %d bookmarks successfully!", n);
+                else _snprintf(tb, sizeof(tb), "No valid bookmarks found in HTML file");
+                set_toast(tb);
+                notify_settings_popup(sender, tb, n > 0, -1);
+            }
+            free(raw);
+        }
+    } else if (strcmp(type, "import_passwords_csv") == 0) {
+        size_t cap = strlen(msg) + 1; char *raw = (char *)malloc(cap);
+        if (raw) {
+            if (json_get_str(msg, "text", raw, cap)) {
+                int n = import_passwords_csv_text(raw);
+                uint64_t pw_total = 0; char *tmp_v = load_vault_redacted_json(&pw_total); free(tmp_v);
+                char tb[96];
+                if (n > 0) _snprintf(tb, sizeof(tb), "Imported %d passwords into encrypted vault!", n);
+                else _snprintf(tb, sizeof(tb), "No valid passwords found in CSV file");
+                set_toast(tb);
+                notify_settings_popup(sender, tb, n > 0, (int)pw_total);
+            }
+            SecureZeroMemory(raw, cap); free(raw);
+        }
     } else if (strcmp(type, "clear_downloads") == 0) {
         g_app.dl_count = 0; render_internal(idx, "lite://downloads");
+    } else if (strcmp(type, "clear_history") == 0) {
+        const char *p = strstr(msg, "\"range_secs\":");
+        uint64_t range = p ? (uint64_t)_atoi64(p + 13) : 0;
+        uint64_t now = now_unix_secs();
+        uint64_t cutoff = (range == 0 || range >= now) ? 0 : (now - range);
+        uint64_t removed = lb_clear_history(g_app.brain, cutoff);
+        char tb[64]; _snprintf(tb, sizeof(tb), "Deleted %llu history items", (unsigned long long)removed);
+        set_toast(tb);
+        render_internal(idx, "lite://history");
+    } else if (strcmp(type, "delete_history_item") == 0) {
+        const char *p = strstr(msg, "\"index\":");
+        if (p) {
+            uint64_t hi = (uint64_t)_atoi64(p + 8);
+            lb_delete_history_index(g_app.brain, hi);
+            render_internal(idx, "lite://history");
+        }
     } else if (strcmp(type, "open_download") == 0 || strcmp(type, "show_download") == 0) {
         const char *p = strstr(msg, "\"index\":");
         if (p) {
@@ -1931,7 +2480,7 @@ static void open_new_tab_ex(const char *url, BOOL is_private) {
     int auto_pip = lb_get_flag(g_app.brain, (const uint8_t *)"auto_pip", 8);
     int idx = g_app.tab_count++;
     Tab *t = &g_app.tabs[idx]; memset(t, 0, sizeof(Tab));
-    t->id = ++g_app.next_tab_id; t->is_private = is_private; t->zoom = 1.0; t->workspace = g_app.active_workspace; t->last_active = GetTickCount();
+    t->id = ++g_app.next_tab_id; t->is_private = is_private; t->zoom = 1.0; t->last_active = GetTickCount();
     strncpy(t->url, url && url[0] ? url : "lite://newtab", sizeof(t->url) - 1);
     strcpy(t->title, is_private ? "Private Tab" : "New Tab");
     g_app.active_tab = idx;
@@ -1979,10 +2528,6 @@ static void switch_to_tab(int idx) {
     sync_omnibox(); repaint();
 }
 
-static const char *workspace_name(int ws) {
-    return (ws == 1) ? "Dev" : ((ws == 2) ? "Media" : "Daily");
-}
-
 static void toggle_split_view(void) {
     if (g_app.split_tab >= 0) {
         int st = g_app.split_tab;
@@ -1996,7 +2541,7 @@ static void toggle_split_view(void) {
     }
     int other = -1;
     for (int i = 0; i < g_app.tab_count; i++) {
-        if (i != g_app.active_tab && g_app.tabs[i].workspace == g_app.active_workspace) { other = i; break; }
+        if (i != g_app.active_tab) { other = i; break; }
     }
     if (other < 0) {
         int cur = g_app.active_tab;
@@ -2008,34 +2553,6 @@ static void toggle_split_view(void) {
     if (g_app.split_ratio < 0.25 || g_app.split_ratio > 0.75) g_app.split_ratio = 0.5;
     if (!g_app.tabs[other].controller && g_app.env) { g_app.tabs[other].discarded = FALSE; create_tab_webview(other); }
     layout_ui(); repaint(); set_toast("Split View ON (drag divider)");
-}
-
-static void switch_workspace(int ws) {
-    if (ws < 0 || ws > 2 || ws == g_app.active_workspace) return;
-    int old_ws = g_app.active_workspace;
-    g_app.split_tab = -1;
-    // Hard-discard every tab in the old workspace -> ~0 MB RAM!
-    for (int i = 0; i < g_app.tab_count; i++) {
-        if (g_app.tabs[i].workspace == old_ws) {
-            Tab *t = &g_app.tabs[i];
-            if (t->controller) {
-                void **cvt = *(void ***)t->controller;
-                ((HRESULT (STDMETHODCALLTYPE *)(void *))cvt[24])(t->controller);
-                com_release(t->controller); t->controller = NULL;
-            }
-            if (t->webview) { com_release(t->webview); t->webview = NULL; }
-            t->sleeping = FALSE; t->discarded = TRUE; t->ab_filter_attached = FALSE;
-        }
-    }
-    g_app.active_workspace = ws;
-    int target = -1;
-    for (int i = 0; i < g_app.tab_count; i++) {
-        if (g_app.tabs[i].workspace == ws) { target = i; break; }
-    }
-    if (target >= 0) switch_to_tab(target);
-    else open_new_tab_ex("lite://newtab", FALSE);
-    char msg[64]; _snprintf(msg, sizeof(msg), "Workspace: %s (old discarded)", workspace_name(ws));
-    set_toast(msg);
 }
 
 static void close_tab(int idx) {
@@ -2189,7 +2706,7 @@ static void layout_ui(void) {
     }
     if (g_app.active_tab >= 0 && g_app.active_tab < g_app.tab_count && g_app.tabs[g_app.active_tab].controller) {
         RECT cr = content_rect();
-        BOOL split_ok = (g_app.split_tab >= 0 && g_app.split_tab < g_app.tab_count && g_app.split_tab != g_app.active_tab && g_app.tabs[g_app.split_tab].workspace == g_app.active_workspace);
+        BOOL split_ok = (g_app.split_tab >= 0 && g_app.split_tab < g_app.tab_count && g_app.split_tab != g_app.active_tab);
         if (split_ok) {
             int cw = cr.right - cr.left;
             int div_x = cr.left + (int)(cw * g_app.split_ratio);
@@ -2241,20 +2758,11 @@ static void paint_chrome(void) {
     round_pill(mdc, ram_r, COL_PILL_BG, COL_BORDER, sc(10));
     draw_txt(mdc, pill_txt, ram_r, g_app.font_sm, COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Clickable Workspace pill (Daily / Dev / Media) — switching auto-discards old workspace (~0 MB!)
-    RECT ws_r = { ram_r.left - sc(64), sc(7), ram_r.left - sc(6), tbh - sc(7) };
-    round_pill(mdc, ws_r, g_app.hover_kind == HIT_WORKSPACE ? COL_TAB_HOV : RGB(46, 22, 30), COL_CRIMSON, sc(10));
-    draw_txt(mdc, workspace_name(g_app.active_workspace), ws_r, g_app.font_sm, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    add_hit(HIT_WORKSPACE, 0, ws_r);
-
     if (sb == 0) {
-        int ws_tabs = 0;
-        for (int i = 0; i < g_app.tab_count; i++) if (g_app.tabs[i].workspace == g_app.active_workspace) ws_tabs++;
-        int tx = sc(8), avail = ws_r.left - sc(46) - tx;
-        int tw = ws_tabs > 0 ? avail / ws_tabs : sc(180);
+        int tx = sc(8), avail = ram_r.left - sc(46) - tx;
+        int tw = g_app.tab_count > 0 ? avail / g_app.tab_count : sc(180);
         if (tw > sc(200)) tw = sc(200); if (tw < sc(80)) tw = sc(80);
         for (int i = 0; i < g_app.tab_count; i++) {
-            if (g_app.tabs[i].workspace != g_app.active_workspace) continue;
             RECT tabr = { tx, sc(5), tx + tw - sc(4), tbh - sc(3) };
             BOOL act = (i == g_app.active_tab || i == g_app.split_tab);
             BOOL hov = (g_app.hover_kind == HIT_TAB && g_app.hover_idx == i) || (g_app.hover_kind == HIT_TAB_CLOSE && g_app.hover_idx == i);
@@ -2322,7 +2830,6 @@ static void paint_chrome(void) {
 
         int ty = oy + sc(36) - g_app.vtab_scroll;
         for (int i = 0; i < g_app.tab_count; i++) {
-            if (g_app.tabs[i].workspace != g_app.active_workspace) continue;
             RECT tabr = { pad, ty, sb - pad, ty + sc(30) };
             if (tabr.bottom > oy + sc(30) && tabr.top < h) {
                 BOOL act = (i == g_app.active_tab || i == g_app.split_tab);
@@ -2572,9 +3079,6 @@ static void handle_shortcut(int sc_id) {
                 char zt[32]; _snprintf(zt, sizeof(zt), "Zoom %.0f%%", t->zoom * 100.0); set_toast(zt);
             } break;
         case SC_TOGGLE_SPLIT: toggle_split_view(); break;
-        case SC_WS_0: switch_workspace(0); break;
-        case SC_WS_1: switch_workspace(1); break;
-        case SC_WS_2: switch_workspace(2); break;
         case SC_TAB_SLEEP: soft_sleep_tab(g_app.ctx_tab_idx); repaint(); break;
         case SC_TAB_DISCARD: hard_discard_tab(g_app.ctx_tab_idx); repaint(); break;
         case SC_TAB_DUP: if (g_app.ctx_tab_idx >= 0 && g_app.ctx_tab_idx < g_app.tab_count) open_new_tab_ex(g_app.tabs[g_app.ctx_tab_idx].url, g_app.tabs[g_app.ctx_tab_idx].is_private); break;
@@ -2582,6 +3086,13 @@ static void handle_shortcut(int sc_id) {
             for (int i = g_app.tab_count - 1; i >= 0; i--) if (i != g_app.ctx_tab_idx) close_tab(i);
             break;
     }
+}
+
+static BOOL is_suppressed_edit_char(WPARAM wp) {
+    // Allow standard editing control chars: Ctrl+C (0x03), Backspace (0x08), Ctrl+V (0x16), Ctrl+X (0x18), Ctrl+Z (0x1A)
+    if (wp == 0x7F) return TRUE;
+    if (wp < 0x20 && wp != 0x03 && wp != 0x08 && wp != 0x16 && wp != 0x18 && wp != 0x1A) return TRUE;
+    return FALSE;
 }
 
 static LRESULT CALLBACK omni_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR ref) {
@@ -2597,31 +3108,35 @@ static LRESULT CALLBACK omni_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         if (ctrl && wp == 'T') { PostMessageW(parent, WM_APP_SHORTCUT, SC_NEW_TAB, 0); return 0; }
         if (ctrl && wp == 'W') { PostMessageW(parent, WM_APP_SHORTCUT, SC_CLOSE_TAB, 0); return 0; }
         if (ctrl && (wp == 'L' || wp == 'E')) { SendMessageW(hwnd, EM_SETSEL, 0, -1); return 0; }
-    } else if (msg == WM_CHAR && (wp == '\r' || wp == '\n' || wp == '\t' || wp == 0x7F)) return 0;
+    } else if (msg == WM_CHAR && is_suppressed_edit_char(wp)) return 0;
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK find_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR ref) {
     (void)uid; HWND parent = (HWND)ref;
     if (msg == WM_KEYDOWN) {
+        BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (wp == VK_RETURN) { PostMessageW(parent, WM_APP_FIND_ENTER, (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0, 0); return 0; }
         if (wp == VK_ESCAPE) { PostMessageW(parent, WM_APP_FIND_ESC, 0, 0); return 0; }
-    } else if (msg == WM_CHAR && (wp == '\r' || wp == '\n' || wp == 0x7F)) return 0;
+        if (ctrl && wp == 'A') { SendMessageW(hwnd, EM_SETSEL, 0, -1); return 0; }
+    } else if (msg == WM_CHAR && is_suppressed_edit_char(wp)) return 0;
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK palette_edit_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR ref) {
     (void)uid; HWND parent = (HWND)ref;
     if (msg == WM_KEYDOWN) {
+        BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (wp == VK_RETURN) { PostMessageW(parent, WM_APP_PALETTE_EXEC, 0, 0); return 0; }
         if (wp == VK_ESCAPE) { PostMessageW(parent, WM_APP_PALETTE_ESC, 0, 0); return 0; }
+        if (ctrl && wp == 'A') { SendMessageW(hwnd, EM_SETSEL, 0, -1); return 0; }
         if (wp == VK_DOWN || wp == VK_UP) {
             int cur = (int)SendMessageW(g_app.palette_list, LB_GETCURSEL, 0, 0);
             int next = (cur + (wp == VK_DOWN ? 1 : -1) + g_app.palette_count) % (g_app.palette_count > 0 ? g_app.palette_count : 1);
             SendMessageW(g_app.palette_list, LB_SETCURSEL, (WPARAM)next, 0);
             return 0;
         }
-    } else if (msg == WM_CHAR && (wp == '\r' || wp == '\n' || wp == 0x7F)) return 0;
+    } else if (msg == WM_CHAR && is_suppressed_edit_char(wp)) return 0;
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
@@ -2652,7 +3167,6 @@ static void on_click(int x, int y) {
                 } return;
             case HIT_DOWNLOADS: show_downloads_popup(hb.rc); return;
             case HIT_MENU: show_hamburger_menu(hb.rc); return;
-            case HIT_WORKSPACE: switch_workspace((g_app.active_workspace + 1) % 3); return;
             case HIT_BM_ITEM: if (hb.index >= 0 && hb.index < g_app.bm_bar_count) navigate_tab(g_app.active_tab, g_app.bm_bar[hb.index].url); return;
             case HIT_FIND_PREV: trigger_find(TRUE); return;
             case HIT_FIND_NEXT: trigger_find(FALSE); return;
@@ -3003,9 +3517,6 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (ctrl && !shift && wp == 'K') handle_shortcut(SC_COMMAND_PALETTE);
             else if (ctrl && shift && wp == 'B') handle_shortcut(SC_BOOKMARKS_BAR);
             else if (ctrl && shift && wp == 'S') handle_shortcut(SC_TOGGLE_SPLIT);
-            else if (ctrl && !shift && wp == '1') handle_shortcut(SC_WS_0);
-            else if (ctrl && !shift && wp == '2') handle_shortcut(SC_WS_1);
-            else if (ctrl && !shift && wp == '3') handle_shortcut(SC_WS_2);
             else if (ctrl && !shift && wp == VK_TAB) handle_shortcut(SC_NEXT_TAB);
             else if (ctrl && shift && wp == VK_TAB) handle_shortcut(SC_PREV_TAB);
             return 0;

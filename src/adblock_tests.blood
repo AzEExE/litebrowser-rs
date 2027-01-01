@@ -9,10 +9,12 @@ test "blocks known ad and tracker subdomains" {
 
 test "parses easylist and hosts filter rules" {
     let eng = litebrowser_blood.adblock.new_engine()
-    let rules = "! comment\n||tracker.badsite.test^\n0.0.0.0 phishing.evil.test\n"
+    let rules = "! comment\n||tracker.badsite.test^\n0.0.0.0 phishing.evil.test\n||cdn.kick.test/ads/banner.js\n||assets.kick.test^$$script,domain=other.test\n"
     litebrowser_blood.adblock.load_filter_text(mut eng, rules, false)
     assert litebrowser_blood.adblock.should_block_url(eng, "https://cdn.tracker.badsite.test/x.js", "https://good.test/")
     assert litebrowser_blood.adblock.should_block_url(eng, "https://phishing.evil.test/login", "https://good.test/")
+    assert !litebrowser_blood.adblock.should_block_url(eng, "https://cdn.kick.test/app.css", "https://kick.test/")
+    assert !litebrowser_blood.adblock.should_block_url(eng, "https://assets.kick.test/main.js", "https://kick.test/")
 }
 
 test "fuzzy matcher scores prefix substring and subsequence" {

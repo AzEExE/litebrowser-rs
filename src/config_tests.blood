@@ -35,3 +35,17 @@ test "parse netscape cookies preserves HttpOnly and secure flags" {
     assert tsv.contains(".youtube.com\t/\tSID\tabc123\t1\t1\t1799000000")
     assert tsv.contains("example.com\t/app\tprefs\tdark\t0\t0\t0")
 }
+
+test "clear history range removes entries by time window" {
+    let cfg = litebrowser_blood.config.default_config()
+    let now: u64 = 1000000
+    litebrowser_blood.config.record_history_at(mut cfg, "Recent", "https://recent.test/", now - 1200)
+    litebrowser_blood.config.record_history_at(mut cfg, "Yesterday", "https://day.test/", now - 50000)
+    litebrowser_blood.config.record_history_at(mut cfg, "Old", "https://old.test/", now - 800000)
+    let r1 = litebrowser_blood.config.clear_history_range(mut cfg, now - 3600)
+    assert r1 == 1
+    assert cfg.history.len() == 2
+    let r2 = litebrowser_blood.config.clear_history_range(mut cfg, 0)
+    assert r2 == 2
+    assert cfg.history.is_empty()
+}

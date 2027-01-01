@@ -149,14 +149,28 @@ pub fn lb_toggle_adblock_for_url(handle: u64, url_bytes: [u8]) -> i32 {
 }
 
 @export("lb_record_history")
-pub fn lb_record_history(handle: u64, title_bytes: [u8], url_bytes: [u8]) -> i32 {
+pub fn lb_record_history(handle: u64, title_bytes: [u8], url_bytes: [u8], visited_at: u64) -> i32 {
     let title = bytes_to_str(title_bytes)
     let url = bytes_to_str(url_bytes)
     let _ = std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
-        litebrowser_blood.config.record_history(mut b.cfg, title, url)
+        litebrowser_blood.config.record_history_at(mut b.cfg, title, url, visited_at)
         1
     } ?? 0
     1
+}
+
+@export("lb_clear_history")
+pub fn lb_clear_history(handle: u64, cutoff_secs: u64) -> u64 {
+    std.hot.try_with_box_mut<BrainState, u64>(handle) { mut b =>
+        litebrowser_blood.config.clear_history_range(mut b.cfg, cutoff_secs)
+    } ?? 0
+}
+
+@export("lb_delete_history_index")
+pub fn lb_delete_history_index(handle: u64, idx: u64) -> i32 {
+    std.hot.try_with_box_mut<BrainState, i32>(handle) { mut b =>
+        if litebrowser_blood.config.delete_history_index(mut b.cfg, idx) { 1 } else { 0 }
+    } ?? 0
 }
 
 @export("lb_dark_init_script")
@@ -197,7 +211,8 @@ pub fn lb_render_internal_page(handle: u64, url_bytes: [u8], extra_bytes: [u8], 
     let extra = bytes_to_str(extra_bytes)
     let html = std.hot.try_with_box<BrainState, str>(handle) { b =>
         if url == "lite://settings" {
-            litebrowser_blood.pages.render_settings_html(b.cfg, b.engine.rule_count, b.cfg.total_blocked, pw_count)
+            let bjson = if extra.is_empty() { "[]" } else { extra }
+            litebrowser_blood.pages.render_settings_html(b.cfg, b.engine.rule_count, b.cfg.total_blocked, pw_count, bjson)
         } else if url == "lite://history" {
             litebrowser_blood.pages.render_history_html(b.cfg)
         } else if url == "lite://passwords" {

@@ -253,14 +253,18 @@ pub fn load_filter_text(mut engine: AdblockEngine, content: str, is_malware: boo
         if line.is_empty() || line.starts_with("!") || line.starts_with("#") || line.starts_with("[") {
             continue
         }
-        // Adblock domain rule: ||example.com^
+        // Pure whole-domain Adblock rule ONLY: ||example.com^ (or ||example.com^$all / ^$important)
+        // Never turn path-specific (||cdn.com/ads.js) or scoped ($domain=, $third-party, $script) rules into whole-domain blocks!
         if line.starts_with("||") {
             let rest = line[2..line.len()].clone()
             let end = find_rule_domain_end(rest)
-            if end > 2 {
-                let dom_part = rest[0..end].clone()
-                let dom = std.text.ascii_lower_str(dom_part)
-                insert_domain_rule(mut engine, dom, is_malware)
+            if end > 2 && end < rest.len() && rest.byte(end) == 94 {
+                let tail = rest[end + 1..rest.len()].clone()
+                if tail.is_empty() || tail == "$$all" || tail == "$$important" {
+                    let dom_part = rest[0..end].clone()
+                    let dom = std.text.ascii_lower_str(dom_part)
+                    insert_domain_rule(mut engine, dom, is_malware)
+                }
             }
             continue
         }
