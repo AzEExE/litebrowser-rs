@@ -365,7 +365,7 @@ static void apply_app_identity(HWND hwnd) {
 #define WM_APP_VAULT_AUTH   (WM_APP + 66)
 #define WM_APP_UPDATE_STATE (WM_APP + 67)
 
-#define BLOOD_VERSION "0.1.2"
+#define BLOOD_VERSION "0.1.3"
 #define LBTB_MAGIC    0x4C425442UL
 
 enum {
@@ -674,7 +674,7 @@ static char *winhttp_get_ex(const char *url_utf8, size_t max_bytes, size_t *out_
     uc.dwStructSize = sizeof(uc); uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) { free(wurl); return NULL; }
     free(wurl);
-    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
     if (!ses) return NULL;
     int rto = (max_bytes > 1024 * 1024) ? 20000 : 5000;
     WinHttpSetTimeouts(ses, 4000, 4000, 4000, rto);
@@ -3531,6 +3531,50 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateEnvInternal)(BOOL, int, LPCWSTR, void *, void *);
+
+static BOOL try_create_env_from_reg(HKEY root, const wchar_t *subkey, const wchar_t *env_var, const wchar_t *app_dir, const wchar_t *udf, void *handler) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) return FALSE;
+    wchar_t ver[64] = {0}, base[MAX_PATH] = {0}, dll[MAX_PATH] = {0};
+    DWORD cb = sizeof(ver), ty = 0;
+    BOOL ok = (RegQueryValueExW(hk, L"pv", NULL, &ty, (BYTE *)ver, &cb) == ERROR_SUCCESS && ver[0] && wcscmp(ver, L"0.0.0.0") != 0);
+    RegCloseKey(hk);
+    if (!ok) return FALSE;
+    GetEnvironmentVariableW(env_var, base, MAX_PATH);
+    if (!base[0]) return FALSE;
+    _snwprintf(dll, MAX_PATH, L"%ls\\%ls\\%ls\\EBWebView\\x64\\EmbeddedBrowserWebView.dll", base, app_dir, ver);
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return FALSE;
+    HMODULE mod = LoadLibraryExW(dll, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!mod) return FALSE;
+    PFN_CreateEnvInternal fn = (PFN_CreateEnvInternal)GetProcAddress(mod, "CreateWebViewEnvironmentWithOptionsInternal");
+    if (!fn) { FreeLibrary(mod); return FALSE; }
+    return SUCCEEDED(fn(TRUE, 0, udf, NULL, handler));
+}
+
+static void create_webview2_env_standalone(const wchar_t *udf, void *handler) {
+    static const wchar_t *WV2_GUID  = L"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    static const wchar_t *EDGE_GUID = L"{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}";
+    wchar_t key[256];
+    _snwprintf(key, 256, L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\%ls", WV2_GUID);
+    if (try_create_env_from_reg(HKEY_LOCAL_MACHINE, key, L"ProgramFiles(x86)", L"Microsoft\\EdgeWebView\\Application", udf, handler)) return;
+    _snwprintf(key, 256, L"SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\%ls", WV2_GUID);
+    if (try_create_env_from_reg(HKEY_LOCAL_MACHINE, key, L"ProgramFiles(x86)", L"Microsoft\\EdgeWebView\\Application", udf, handler)) return;
+    _snwprintf(key, 256, L"Software\\Microsoft\\EdgeUpdate\\Clients\\%ls", WV2_GUID);
+    if (try_create_env_from_reg(HKEY_CURRENT_USER, key, L"LOCALAPPDATA", L"Microsoft\\EdgeWebView\\Application", udf, handler)) return;
+    _snwprintf(key, 256, L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\%ls", EDGE_GUID);
+    if (try_create_env_from_reg(HKEY_LOCAL_MACHINE, key, L"ProgramFiles(x86)", L"Microsoft\\Edge\\Application", udf, handler)) return;
+    // Fallback to WebView2Loader.dll if present
+    wchar_t exe_dir[MAX_PATH] = {0}; GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+    wchar_t *slash = wcsrchr(exe_dir, L'\\'); if (slash) *(slash + 1) = 0;
+    wchar_t dll_path[MAX_PATH]; _snwprintf(dll_path, MAX_PATH, L"%lsWebView2Loader.dll", exe_dir);
+    HMODULE wv2 = LoadLibraryW(dll_path); if (!wv2) wv2 = LoadLibraryW(L"WebView2Loader.dll");
+    if (wv2) {
+        PFN_CreateEnv create_env = (PFN_CreateEnv)GetProcAddress(wv2, "CreateCoreWebView2EnvironmentWithOptions");
+        if (create_env) create_env(NULL, udf, NULL, handler);
+    }
+}
+
 int lb_run_browser(uint64_t brain_handle) {
     memset(&g_app, 0, sizeof(g_app));
     g_app.brain = brain_handle; g_app.suggest_sel = -1; g_app.split_tab = -1; g_app.split_ratio = 0.5; g_app.drag_tab_idx = -1;
@@ -3629,18 +3673,11 @@ int lb_run_browser(uint64_t brain_handle) {
     g_app.palette_list = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 8, 42, 464, 250, g_app.palette_popup, (HMENU)ID_PALETTE_LIST, hinst, NULL);
     SendMessageW(g_app.palette_list, WM_SETFONT, (WPARAM)g_app.font_ui, TRUE);
 
-    wchar_t exe_dir[MAX_PATH] = {0}; GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
-    wchar_t *slash = wcsrchr(exe_dir, L'\\'); if (slash) *(slash + 1) = 0;
-    wchar_t dll_path[MAX_PATH]; _snwprintf(dll_path, MAX_PATH, L"%lsWebView2Loader.dll", exe_dir);
-    HMODULE wv2 = LoadLibraryW(dll_path); if (!wv2) wv2 = LoadLibraryW(L"WebView2Loader.dll");
-    if (wv2) {
-        PFN_CreateEnv create_env = (PFN_CreateEnv)GetProcAddress(wv2, "CreateCoreWebView2EnvironmentWithOptions");
-        if (create_env) {
-            wchar_t appdata[MAX_PATH] = {0}, udf[MAX_PATH] = {0};
-            GetEnvironmentVariableW(L"LOCALAPPDATA", appdata, MAX_PATH);
-            _snwprintf(udf, MAX_PATH, L"%ls\\LiteBrowserBlood\\WebView2", appdata[0] ? appdata : L".");
-            create_env(NULL, udf, NULL, make_handler(on_env_created, NULL));
-        }
+    {
+        wchar_t appdata[MAX_PATH] = {0}, udf[MAX_PATH] = {0};
+        GetEnvironmentVariableW(L"LOCALAPPDATA", appdata, MAX_PATH);
+        _snwprintf(udf, MAX_PATH, L"%ls\\LiteBrowserBlood\\WebView2", appdata[0] ? appdata : L".");
+        create_webview2_env_standalone(udf, make_handler(on_env_created, NULL));
     }
 
     HANDLE rth = CreateThread(NULL, 0, ram_monitor_thread, NULL, 0, NULL);

@@ -4,7 +4,7 @@
 
 > **Personal Note:** This is the experimental **Blood** branch of [LiteBrowser (`AzEExE/litebrowser-rs`)](https://github.com/AzEExE/litebrowser-rs). It uses a separate profile folder (`%APPDATA%\LiteBrowserBlood` and `%LOCALAPPDATA%\LiteBrowserBlood`) so it never interferes with your main Rust LiteBrowser install. As with the main build, it is made for personal daily browsing — please don't rely on it for serious banking or critical personal vaults.
 
-- **Estimated executable size:** `~1.2 MB` (`litebrowser-blood.exe`, including embedded Remix Icon 4.6.0 font and 7-size crimson icon)
+- **Estimated executable size:** `~1.25 MB` (`litebrowser-blood.exe` — completely standalone single `.exe`, zero `WebView2Loader.dll` needed, includes embedded Remix Icon 4.6.0 font and 7-size crimson icon)
 - **Target OS:** Windows 11 / Windows 10 x64 (uses the built-in Microsoft Edge WebView2 Runtime)
 
 ## Highlights
@@ -36,4 +36,4 @@ blood test
 blood build litebrowser_blood.main -o litebrowser-blood.exe
 ```
 
-Place `WebView2Loader.dll` (x64) next to `litebrowser-blood.exe` and launch.
+Run `litebrowser-blood.exe` directly — no `WebView2Loader.dll` or extra files required.

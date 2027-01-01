@@ -238,7 +238,7 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
         <button class="primary" onclick="post({type:'register_default'})">Set as Default Browser</button>
       </div>
       <div class="row">
-        <div><label>Software Updates (Blood Edition v0.1.2)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
+        <div><label>Software Updates (Blood Edition v0.1.3)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
         <button onclick="post({type:'check_updates'})">Check for Updates</button>
       </div>
     </div>
