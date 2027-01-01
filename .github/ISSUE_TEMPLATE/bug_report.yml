@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a crash, visual glitch, adblock issue, or broken feature in LiteBrowser RS
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/AzEExE/litebrowser-rs/security/advisories/new) instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: LiteBrowser RS Version
+      description: Found in `lite://settings` under Automatic Updates
+      placeholder: e.g. v0.1.8
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version
+      placeholder: e.g. Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open LiteBrowser RS
+        2. Navigate to ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots / Crash Log (Optional)
+      description: Paste screenshots or contents of `%LOCALAPPDATA%\LiteBrowserRS\crash.log` if it crashed.
