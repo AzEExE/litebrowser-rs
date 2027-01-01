@@ -152,8 +152,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub suppress_vertical_tabs_suggestion: bool,
     #[serde(default)]
-    pub last_anim_boot_time: u64,
-    #[serde(default)]
     pub window_maximized: bool,
     #[serde(default = "default_win_pos")]
     pub window_x: i32,
@@ -275,7 +273,6 @@ impl Default for AppConfig {
             vertical_tabs: false,
             vertical_sidebar_width: default_sidebar_w(),
             suppress_vertical_tabs_suggestion: false,
-            last_anim_boot_time: 0,
             window_maximized: false,
             window_x: default_win_pos(),
             window_y: default_win_pos(),
@@ -703,7 +700,7 @@ pub fn strip_tracking_parameters(raw_url: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
-fn urlencoding_simple(input: &str) -> String {
+pub fn urlencoding_simple(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
         match b {

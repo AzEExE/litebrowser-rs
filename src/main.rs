@@ -5,6 +5,7 @@ mod config;
 mod dark_menu;
 mod dark_mode;
 mod favicon;
+mod http;
 mod importer;
 mod memory;
 mod pages;
@@ -16,7 +17,9 @@ mod vault;
 mod webview;
 
 use crate::adblock_engine::AdblockService;
-use crate::config::{extract_domain, normalize_url_key, AppConfig, DownloadRecord, SessionTab};
+use crate::config::{
+    extract_domain, normalize_url_key, urlencoding_simple, AppConfig, DownloadRecord, SessionTab,
+};
 use crate::dark_menu::{show_dark_menu, DarkMenuEntry};
 use crate::favicon::draw_favicon;
 use crate::importer::{
@@ -351,6 +354,7 @@ struct SharedRuntime {
     webview_browser_pid: Arc<AtomicU32>,
     update_shared: Arc<Mutex<UpdateState>>,
     windows: Rc<RefCell<Vec<HWND>>>,
+    font_mem_handle: HANDLE,
 }
 
 thread_local! {
@@ -431,6 +435,16 @@ impl SharedRuntime {
                 });
             }
 
+            let font_mem_handle = unsafe {
+                let mut installed: u32 = 0;
+                AddFontMemResourceEx(
+                    REMIXICON_TTF.as_ptr() as *const _,
+                    REMIXICON_TTF.len() as u32,
+                    None,
+                    &mut installed,
+                )
+            };
+
             let rt = Rc::new(Self {
                 config: Rc::new(RefCell::new(config)),
                 vault: Rc::new(RefCell::new(vault)),
@@ -444,6 +458,7 @@ impl SharedRuntime {
                 webview_browser_pid,
                 update_shared: Arc::new(Mutex::new(UpdateState::Idle)),
                 windows: Rc::new(RefCell::new(vec![hwnd])),
+                font_mem_handle,
             });
             *slot.borrow_mut() = Some(Rc::clone(&rt));
             (rt, true)
@@ -468,7 +483,6 @@ struct BrowserApp {
     font_tiny: HFONT,
     font_icon: HFONT,
     font_icon_sm: HFONT,
-    font_mem_handle: HANDLE,
     brush_input_bg: HBRUSH,
     brush_popup_bg: HBRUSH,
 
@@ -530,16 +544,6 @@ impl BrowserApp {
     fn new(hwnd: HWND) -> Box<Self> {
         let (shared, is_primary) = SharedRuntime::get_or_init(hwnd);
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-
-        let font_mem_handle = unsafe {
-            let mut installed: u32 = 0;
-            AddFontMemResourceEx(
-                REMIXICON_TTF.as_ptr() as *const _,
-                REMIXICON_TTF.len() as u32,
-                None,
-                &mut installed,
-            )
-        };
 
         let font_ui =
             unsafe { create_font(dpi, 14, FW_NORMAL.0 as i32, w!("Segoe UI Variable Text")) };
@@ -757,7 +761,6 @@ impl BrowserApp {
             font_tiny,
             font_icon,
             font_icon_sm,
-            font_mem_handle,
             brush_input_bg,
             brush_popup_bg,
             config: Rc::clone(&shared.config),
@@ -1358,16 +1361,7 @@ impl BrowserApp {
             }
             let key = s.to_lowercase();
             if seen_labels.insert(key) {
-                let encoded = s
-                    .bytes()
-                    .map(|b| match b {
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                            (b as char).to_string()
-                        }
-                        b' ' => "+".to_string(),
-                        _ => format!("%{:02X}", b),
-                    })
-                    .collect::<String>();
+                let encoded = urlencoding_simple(&s);
                 let search_url = template.replace("{query}", &encoded);
                 self.suggest_items.push(SuggestionItem {
                     label: s,
@@ -1827,17 +1821,8 @@ impl BrowserApp {
     }
 
     fn restore_lazy_session_or_home(&mut self) {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let is_detached = args.iter().any(|a| a == "--detach");
-        let is_private_cli = args.iter().any(|a| a == "--private");
-        // Check if Windows launched us with a URL/file argument (default browser click or detached tab!)
-        let cli_url: Option<String> = args.iter().find(|a| !a.starts_with('-')).cloned();
-
-        if is_detached {
-            let target = cli_url.map(|u| self.config.borrow().resolve_omnibox_input(&u));
-            self.open_new_tab(target, is_private_cli);
-            return;
-        }
+        // Check if Windows launched us with a URL/file argument (default browser click)
+        let cli_url: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
 
         let (should_restore, saved_tabs, saved_active) = {
             let cfg = self.config.borrow();
@@ -6418,8 +6403,14 @@ impl Drop for BrowserApp {
             let _ = DeleteObject(self.font_icon_sm);
             let _ = DeleteObject(self.brush_input_bg);
             let _ = DeleteObject(self.brush_popup_bg);
-            if !self.font_mem_handle.is_invalid() {
-                let _ = RemoveFontMemResourceEx(self.font_mem_handle);
+            if is_last_window {
+                SHARED_RUNTIME.with(|slot| {
+                    if let Some(rt) = slot.borrow_mut().take() {
+                        if !rt.font_mem_handle.is_invalid() {
+                            let _ = RemoveFontMemResourceEx(rt.font_mem_handle);
+                        }
+                    }
+                });
             }
         }
     }
@@ -6541,25 +6532,12 @@ fn main() {
         RegisterClassW(&popup_wc);
 
         let init_cfg = AppConfig::load();
-        let cli_args: Vec<String> = std::env::args().skip(1).collect();
-        let cli_win_x = cli_args
-            .iter()
-            .find_map(|a| a.strip_prefix("--window-x=")?.parse::<i32>().ok());
-        let cli_win_y = cli_args
-            .iter()
-            .find_map(|a| a.strip_prefix("--window-y=")?.parse::<i32>().ok());
-        let is_detached_launch = cli_args.iter().any(|a| a == "--detach");
-
         let win_w = init_cfg.window_w.max(640);
         let win_h = init_cfg.window_h.max(480);
-        let (raw_x, raw_y) = match (cli_win_x, cli_win_y) {
-            (Some(cx), Some(cy)) => (cx, cy),
-            _ => (init_cfg.window_x, init_cfg.window_y),
-        };
-        let (win_x, win_y) = if raw_x != i32::MIN && raw_y != i32::MIN {
+        let (win_x, win_y) = if init_cfg.window_x != i32::MIN && init_cfg.window_y != i32::MIN {
             let pt = POINT {
-                x: raw_x + 40,
-                y: raw_y + 40,
+                x: init_cfg.window_x + 40,
+                y: init_cfg.window_y + 40,
             };
             let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
@@ -6568,8 +6546,8 @@ fn main() {
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let work = mi.rcWork;
-                let cx = raw_x.clamp(work.left, (work.right - 200).max(work.left));
-                let cy = raw_y.clamp(work.top, (work.bottom - 120).max(work.top));
+                let cx = init_cfg.window_x.clamp(work.left, (work.right - 200).max(work.left));
+                let cy = init_cfg.window_y.clamp(work.top, (work.bottom - 120).max(work.top));
                 (cx, cy)
             } else {
                 (CW_USEDEFAULT, CW_USEDEFAULT)
@@ -6584,7 +6562,7 @@ fn main() {
             win_y,
             win_w,
             win_h,
-            init_cfg.window_maximized && !is_detached_launch,
+            init_cfg.window_maximized,
         )
         .expect("Failed to create main window");
 
@@ -7220,22 +7198,6 @@ unsafe extern "system" fn omnibox_subclass_proc(
             };
             if let Some(sc) = global_sc {
                 let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(sc), LPARAM(0));
-                return LRESULT(0);
-            }
-            if ctrl && vk == 0x4B {
-                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(SHORTCUT_COMMAND_PALETTE), LPARAM(0));
-                return LRESULT(0);
-            }
-            if ctrl && vk == 0x54 {
-                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(SHORTCUT_NEW_TAB), LPARAM(0));
-                return LRESULT(0);
-            }
-            if ctrl && vk == 0x57 {
-                let _ = PostMessageW(parent, WM_APP_SHORTCUT, WPARAM(SHORTCUT_CLOSE_TAB), LPARAM(0));
-                return LRESULT(0);
-            }
-            if ctrl && vk == 0x4C {
-                SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1isize));
                 return LRESULT(0);
             }
         }

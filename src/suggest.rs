@@ -1,3 +1,5 @@
+use crate::config::urlencoding_simple;
+use crate::http;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,7 +56,7 @@ pub fn spawn_search_suggest(
 }
 
 fn fetch_suggestions(query: &str, engine_name: &str) -> Vec<String> {
-    let encoded = percent_encode(query);
+    let encoded = urlencoding_simple(query);
     let eng_low = engine_name.to_lowercase();
 
     let url = if eng_low.contains("youtube") {
@@ -79,17 +81,12 @@ fn fetch_suggestions(query: &str, engine_name: &str) -> Vec<String> {
         format!("https://duckduckgo.com/ac/?q={}&type=list", encoded)
     };
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(3))
-        .build();
-    let Ok(resp) = agent
-        .get(&url)
-        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .call()
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = resp.into_string() else {
+    let Ok(body) = http::get_text(
+        &url,
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        None,
+        3000,
+    ) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -106,20 +103,6 @@ fn fetch_suggestions(query: &str, engine_name: &str) -> Vec<String> {
                     out.push(t.to_string());
                 }
             }
-        }
-    }
-    out
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
     out

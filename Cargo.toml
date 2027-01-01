@@ -1,6 +1,6 @@
 [package]
 name = "litebrowser-rs"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "Low-RAM native Windows 11 browser powered by Rust, WebView2, and adblock-rust"
 
@@ -8,7 +8,6 @@ description = "Low-RAM native Windows 11 browser powered by Rust, WebView2, and 
 adblock = { version = "0.14", features = ["embedded-domain-resolver"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = "2"
 url = "2"
 webview2-com = "0.33"
 windows-core = "0.58"
@@ -21,6 +20,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",

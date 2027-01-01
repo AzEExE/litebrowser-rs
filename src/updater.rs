@@ -1,12 +1,13 @@
+use crate::http;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const CURRENT_VERSION: &str = "0.1.7.1";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/AzEExE/litebrowser-rs/releases/latest";
 
@@ -86,31 +87,14 @@ pub fn spawn_update_check(
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(7))
-            .build();
         let ua = format!("LiteBrowserRS/{}", CURRENT_VERSION);
-        let resp = agent
-            .get(LATEST_RELEASE_API)
-            .set("User-Agent", &ua)
-            .set("Accept", "application/vnd.github+json")
-            .call();
-
-        let body = match resp {
-            Ok(r) => match r.into_string() {
-                Ok(s) => s,
-                Err(_) => {
-                    if manual {
-                        set_and_notify(
-                            hwnd_raw,
-                            notify_msg,
-                            &shared,
-                            UpdateState::Error("Could not read release info".into()),
-                        );
-                    }
-                    return;
-                }
-            },
+        let body = match http::get_text(
+            LATEST_RELEASE_API,
+            &ua,
+            Some("Accept: application/vnd.github+json\r\n"),
+            7000,
+        ) {
+            Ok(s) => s,
             Err(_) => {
                 if manual {
                     set_and_notify(
@@ -226,28 +210,6 @@ pub fn spawn_update_download_and_apply(
         let new_exe = append_ext(&cur_exe, "new");
         let old_exe = append_ext(&cur_exe, "old");
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(60))
-            .build();
-        let ua = format!("LiteBrowserRS/{}", CURRENT_VERSION);
-        let resp = match agent.get(&info.download_url).set("User-Agent", &ua).call() {
-            Ok(r) => r,
-            Err(_) => {
-                set_and_notify(
-                    hwnd_raw,
-                    notify_msg,
-                    &shared,
-                    UpdateState::Error("Failed to download update".into()),
-                );
-                return;
-            }
-        };
-
-        let total_bytes: u64 = resp
-            .header("Content-Length")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-
         let mut file = match File::create(&new_exe) {
             Ok(f) => f,
             Err(_) => {
@@ -261,65 +223,47 @@ pub fn spawn_update_download_and_apply(
             }
         };
 
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 65536];
+        let ua = format!("LiteBrowserRS/{}", CURRENT_VERSION);
         let mut received: u64 = 0;
         let mut last_pct: u8 = 0;
         let mut magic = [0u8; 2];
         let mut magic_len = 0usize;
 
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if magic_len < 2 {
-                        let take = (2 - magic_len).min(n);
-                        magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
-                        magic_len += take;
-                    }
-                    if file.write_all(&buf[..n]).is_err() {
-                        drop(file);
-                        let _ = fs::remove_file(&new_exe);
-                        set_and_notify(
-                            hwnd_raw,
-                            notify_msg,
-                            &shared,
-                            UpdateState::Error("Disk write failed during update".into()),
-                        );
-                        return;
-                    }
-                    received += n as u64;
-                    if total_bytes > 0 {
-                        let pct = ((received * 100) / total_bytes).min(99) as u8;
-                        if pct >= last_pct.saturating_add(5) {
-                            last_pct = pct;
-                            set_and_notify(
-                                hwnd_raw,
-                                notify_msg,
-                                &shared,
-                                UpdateState::Downloading {
-                                    version: info.version.clone(),
-                                    percent: pct,
-                                },
-                            );
-                        }
-                    }
-                }
-                Err(_) => {
-                    drop(file);
-                    let _ = fs::remove_file(&new_exe);
+        let dl_res = http::get_streaming(&info.download_url, &ua, None, 60_000, |chunk, total_bytes| {
+            if magic_len < 2 {
+                let take = (2 - magic_len).min(chunk.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+                magic_len += take;
+            }
+            file.write_all(chunk)
+                .map_err(|_| "Disk write failed during update".to_string())?;
+            received += chunk.len() as u64;
+            if total_bytes > 0 {
+                let pct = ((received * 100) / total_bytes).min(99) as u8;
+                if pct >= last_pct.saturating_add(5) {
+                    last_pct = pct;
                     set_and_notify(
                         hwnd_raw,
                         notify_msg,
                         &shared,
-                        UpdateState::Error("Download interrupted".into()),
+                        UpdateState::Downloading {
+                            version: info.version.clone(),
+                            percent: pct,
+                        },
                     );
-                    return;
                 }
             }
-        }
+            Ok(())
+        });
+
         let _ = file.flush();
         drop(file);
+
+        if let Err(err_msg) = dl_res {
+            let _ = fs::remove_file(&new_exe);
+            set_and_notify(hwnd_raw, notify_msg, &shared, UpdateState::Error(err_msg));
+            return;
+        }
 
         // Sanity check: must be a valid Windows PE binary (`MZ`) and > 1 MB
         if magic != *b"MZ" || received < 1_000_000 {
