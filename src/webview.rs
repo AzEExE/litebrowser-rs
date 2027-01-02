@@ -11,11 +11,13 @@ use crate::vault::{
     build_autofill_script, PasswordVault, PASSWORD_CAPTURE_SCRIPT, READER_MODE_TOGGLE_SCRIPT,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
+    ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile,
     ICoreWebView2Settings4, ICoreWebView2_13,
     ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
@@ -81,6 +83,20 @@ pub const SHORTCUT_HISTORY: usize = 18;
 pub const SHORTCUT_DOWNLOADS: usize = 19;
 
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Keeps active WebView2 download COM objects alive until COMPLETED or INTERRUPTED
+    /// so BytesReceivedChanged / StateChanged callbacks never drop prematurely.
+    static ACTIVE_DOWNLOADS: RefCell<HashMap<u64, ICoreWebView2DownloadOperation>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Seeds the monotonic download ID counter past any IDs loaded from `config.json`
+/// so new downloads after a restart never collide with previously completed records.
+pub fn seed_download_id(max_existing_id: u64) {
+    let next = max_existing_id.saturating_add(1).max(1);
+    NEXT_DOWNLOAD_ID.fetch_max(next, Ordering::SeqCst);
+}
 
 /// Hardened + lean Chromium flags (0 MB extra RAM):
 /// - Strips Edge bloat, telemetry, sync, shopping, domain reliability
@@ -1253,30 +1269,74 @@ pub fn toggle_tab_mute(webview: &ICoreWebView2) -> bool {
     false
 }
 
+#[inline]
+fn download_state_str(
+    st: COREWEBVIEW2_DOWNLOAD_STATE,
+    rec_u: u64,
+    tot_u: u64,
+) -> &'static str {
+    if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED || (tot_u > 0 && rec_u >= tot_u) {
+        "completed"
+    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+        "interrupted"
+    } else {
+        "downloading"
+    }
+}
+
 /// Hooks BytesReceivedChanged + StateChanged on an approved download operation
 /// and marks it `"completed"` cleanly as soon as 100% is reached or StateChanged fires.
 pub fn attach_download_tracking(
     owner_hwnd: Rc<Cell<isize>>,
     tab_id: u64,
     args: &ICoreWebView2DownloadStartingEventArgs,
-    fname: String,
-    path: String,
+    mut fname: String,
+    mut path: String,
     events_dl: EventQueue,
 ) {
     unsafe {
         let Ok(op) = args.DownloadOperation() else {
             return;
         };
-        let dl_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+        let dl_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::SeqCst);
         let mut uri_ptr = PWSTR::null();
         let dl_url = if op.Uri(&mut uri_ptr).is_ok() {
             take_pwstr(uri_ptr)
         } else {
             String::new()
         };
+        if path.is_empty() {
+            let mut p_ptr = PWSTR::null();
+            if op.ResultFilePath(&mut p_ptr).is_ok() {
+                path = take_pwstr(p_ptr);
+            }
+        }
+        if fname.is_empty() {
+            fname = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    dl_url
+                        .split('?')
+                        .next()
+                        .and_then(|u| u.rsplit('/').next())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "download".to_string());
+        }
+
         let mut total_i: i64 = 0;
+        let mut rec_i: i64 = 0;
+        let mut init_st = COREWEBVIEW2_DOWNLOAD_STATE::default();
         let _ = op.TotalBytesToReceive(&mut total_i);
+        let _ = op.BytesReceived(&mut rec_i);
+        let _ = op.State(&mut init_st);
         let total_u = total_i.max(0) as u64;
+        let rec_u = rec_i.max(0) as u64;
+        let init_state = download_state_str(init_st, rec_u, total_u);
 
         events_dl.borrow_mut().push(WebViewEvent::DownloadUpdated {
             tab_id,
@@ -1285,8 +1345,8 @@ pub fn attach_download_tracking(
             path: path.clone(),
             url: dl_url.clone(),
             total_bytes: total_u,
-            received_bytes: 0,
-            state: "downloading".to_string(),
+            received_bytes: rec_u,
+            state: init_state.to_string(),
         });
         let _ = PostMessageW(
             owner_hwnd_val(&owner_hwnd),
@@ -1294,6 +1354,14 @@ pub fn attach_download_tracking(
             WPARAM(tab_id as usize),
             LPARAM(0),
         );
+
+        if init_state != "downloading" {
+            return;
+        }
+
+        ACTIVE_DOWNLOADS.with(|m| {
+            m.borrow_mut().insert(dl_id, op.clone());
+        });
 
         let mut dl_tok = std::mem::zeroed();
         let ev_bytes = Rc::clone(&events_dl);
@@ -1312,15 +1380,12 @@ pub fn attach_download_tracking(
                     let _ = o.State(&mut st);
                     let rec_u = rec_i.max(0) as u64;
                     let tot_u = tot_i.max(0) as u64;
-                    let st_str = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                        || (tot_u > 0 && rec_u >= tot_u)
-                    {
-                        "completed"
-                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                        "interrupted"
-                    } else {
-                        "downloading"
-                    };
+                    let st_str = download_state_str(st, rec_u, tot_u);
+                    if st_str != "downloading" {
+                        ACTIVE_DOWNLOADS.with(|m| {
+                            m.borrow_mut().remove(&dl_id);
+                        });
+                    }
                     ev_bytes.borrow_mut().push(WebViewEvent::DownloadUpdated {
                         tab_id,
                         id: dl_id,
@@ -1345,9 +1410,9 @@ pub fn attach_download_tracking(
 
         let ev_state = Rc::clone(&events_dl);
         let oh_state = Rc::clone(&owner_hwnd);
-        let fn_s = fname;
-        let p_s = path;
-        let u_s = dl_url;
+        let fn_s = fname.clone();
+        let p_s = path.clone();
+        let u_s = dl_url.clone();
         let _ = op.add_StateChanged(
             &StateChangedEventHandler::create(Box::new(move |op_opt, _| {
                 if let Some(o) = op_opt {
@@ -1359,15 +1424,12 @@ pub fn attach_download_tracking(
                     let _ = o.TotalBytesToReceive(&mut tot_i);
                     let rec_u = rec_i.max(0) as u64;
                     let tot_u = tot_i.max(0) as u64;
-                    let st_str = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                        || (tot_u > 0 && rec_u >= tot_u)
-                    {
-                        "completed"
-                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                        "interrupted"
-                    } else {
-                        "downloading"
-                    };
+                    let st_str = download_state_str(st, rec_u, tot_u);
+                    if st_str != "downloading" {
+                        ACTIVE_DOWNLOADS.with(|m| {
+                            m.borrow_mut().remove(&dl_id);
+                        });
+                    }
                     ev_state.borrow_mut().push(WebViewEvent::DownloadUpdated {
                         tab_id,
                         id: dl_id,
@@ -1389,6 +1451,38 @@ pub fn attach_download_tracking(
             })),
             &mut dl_tok,
         );
+
+        // Guard against instant completion occurring between initial read and callback registration
+        let mut post_st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+        let mut post_rec: i64 = 0;
+        let mut post_tot: i64 = 0;
+        let _ = op.State(&mut post_st);
+        let _ = op.BytesReceived(&mut post_rec);
+        let _ = op.TotalBytesToReceive(&mut post_tot);
+        let post_rec_u = post_rec.max(0) as u64;
+        let post_tot_u = post_tot.max(0) as u64;
+        let post_state = download_state_str(post_st, post_rec_u, post_tot_u);
+        if post_state != "downloading" {
+            ACTIVE_DOWNLOADS.with(|m| {
+                m.borrow_mut().remove(&dl_id);
+            });
+            events_dl.borrow_mut().push(WebViewEvent::DownloadUpdated {
+                tab_id,
+                id: dl_id,
+                filename: fname,
+                path,
+                url: dl_url,
+                total_bytes: post_tot_u,
+                received_bytes: post_rec_u,
+                state: post_state.to_string(),
+            });
+            let _ = PostMessageW(
+                owner_hwnd_val(&owner_hwnd),
+                WM_APP_TAB_UPDATED,
+                WPARAM(tab_id as usize),
+                LPARAM(0),
+            );
+        }
     }
 }
 

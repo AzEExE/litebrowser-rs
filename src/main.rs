@@ -42,9 +42,10 @@ use crate::vault::{
 };
 use crate::webview::{
     apply_dark_mode_live, attach_download_tracking, create_tab_webview, import_netscape_cookies,
-    init_webview_environment, navigate_or_internal, resume_webview, show_webview,
-    soft_sleep_webview, sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute,
-    try_enter_pip_then_hide, try_exit_pip_on_focus, EventQueue, WebViewEvent, SHORTCUT_BACK,
+    init_webview_environment, navigate_or_internal, resume_webview, seed_download_id,
+    show_webview, soft_sleep_webview, sync_adblock_resource_filters, toggle_reader_mode,
+    toggle_tab_mute, try_enter_pip_then_hide, try_exit_pip_on_focus, EventQueue, WebViewEvent,
+    SHORTCUT_BACK,
     SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
     SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
     SHORTCUT_NEW_TAB, SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
@@ -96,8 +97,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed,
+    GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+    IsWindowVisible, IsZoomed,
     KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
@@ -148,6 +150,7 @@ const RI_VOLUME_UP: &str = "\u{F2A2}";
 const TIMER_TAB_SLEEP: usize = 2;
 const TIMER_PIP_ADOPT: usize = 3;
 const TIMER_DL_SHAKE: usize = 4;
+const TIMER_DL_POPUP: usize = 5;
 
 const WM_APP_OMNIBOX_ENTER: u32 = WM_APP + 20;
 const WM_APP_FIND_ENTER: u32 = WM_APP + 21;
@@ -373,10 +376,22 @@ impl SharedRuntime {
             }
 
             let mut config = AppConfig::load();
+            let mut config_dirty = false;
+            // Any download left in "downloading" from a previous closed/crashed session is no longer running
+            for dl in &mut config.downloads {
+                if dl.state == "downloading" {
+                    dl.state = "interrupted".to_string();
+                    config_dirty = true;
+                }
+            }
+            seed_download_id(config.downloads.iter().map(|d| d.id).max().unwrap_or(0));
             let mut vault = PasswordVault::load();
             if !config.saved_passwords.is_empty() {
                 let legacy = std::mem::take(&mut config.saved_passwords);
                 vault.merge(legacy);
+                config_dirty = true;
+            }
+            if config_dirty {
                 config.save();
             }
             let adblock = AdblockService::new(
@@ -471,6 +486,7 @@ struct BrowserApp {
     omnibox: HWND,
     find_edit: HWND,
     suggest_popup: HWND,
+    download_popup: HWND,
     drag_ghost: HWND,
     palette_popup: HWND,
     palette_edit: HWND,
@@ -534,6 +550,8 @@ struct BrowserApp {
     pip_adopt_ticks: u8,
     download_unread_dot: bool,
     download_shake_start: Option<Instant>,
+    download_popup_id: Option<u64>,
+    download_popup_hover: u8,
     vault_unlocked_until: Option<Instant>,
     pending_vault_action: Option<PendingVaultAction>,
     last_mouse_pos: POINT,
@@ -613,6 +631,40 @@ impl BrowserApp {
                 0,
                 340,
                 180,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                pop,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                &corner_pref as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_col: u32 = COL_BORDER.0;
+            let _ = DwmSetWindowAttribute(
+                pop,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34),
+                &border_col as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            pop
+        };
+
+        // Zero-RAM custom-painted dark floating download progress/completion bubble
+        let download_popup = unsafe {
+            let pop = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("LiteBrowserPopupClass"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                312,
+                96,
                 hwnd,
                 None,
                 hinst,
@@ -750,6 +802,7 @@ impl BrowserApp {
             omnibox,
             find_edit,
             suggest_popup,
+            download_popup,
             drag_ghost,
             palette_popup,
             palette_edit,
@@ -807,6 +860,8 @@ impl BrowserApp {
             pip_adopt_ticks: 0,
             download_unread_dot: false,
             download_shake_start: None,
+            download_popup_id: None,
+            download_popup_hover: 0,
             vault_unlocked_until: None,
             pending_vault_action: None,
             last_mouse_pos: POINT { x: -1000, y: -1000 },
@@ -816,6 +871,7 @@ impl BrowserApp {
         let raw_ptr = (&mut *app as *mut BrowserApp) as isize;
         unsafe {
             SetWindowLongPtrW(suggest_popup, GWLP_USERDATA, raw_ptr);
+            SetWindowLongPtrW(download_popup, GWLP_USERDATA, raw_ptr);
             SetWindowLongPtrW(drag_ghost, GWLP_USERDATA, raw_ptr);
             SetWindowLongPtrW(palette_popup, GWLP_USERDATA, raw_ptr);
         }
@@ -1044,6 +1100,451 @@ impl BrowserApp {
         unsafe {
             let _ = ShowWindow(self.suggest_popup, SW_HIDE);
             let _ = ShowWindow(self.palette_popup, SW_HIDE);
+            let _ = ShowWindow(self.download_popup, SW_HIDE);
+        }
+    }
+
+    fn hide_download_popup(&mut self) {
+        self.download_popup_hover = 0;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DL_POPUP);
+            let _ = ShowWindow(self.download_popup, SW_HIDE);
+        }
+    }
+
+    fn download_popup_rects(&self, w: i32, h: i32, completed: bool) -> (RECT, RECT, RECT) {
+        let pad = self.scale(12);
+        let close_sz = self.scale(22);
+        let close_r = RECT {
+            left: w - pad - close_sz,
+            top: self.scale(10),
+            right: w - pad,
+            bottom: self.scale(10) + close_sz,
+        };
+        if !completed {
+            return (close_r, RECT::default(), RECT::default());
+        }
+        let btn_h = self.scale(26);
+        let btn_y = h - self.scale(10) - btn_h;
+        let gap = self.scale(8);
+        let btn_w = (w - pad * 2 - gap) / 2;
+        let open_r = RECT {
+            left: pad,
+            top: btn_y,
+            right: pad + btn_w,
+            bottom: btn_y + btn_h,
+        };
+        let folder_r = RECT {
+            left: open_r.right + gap,
+            top: btn_y,
+            right: w - pad,
+            bottom: btn_y + btn_h,
+        };
+        (close_r, open_r, folder_r)
+    }
+
+    fn show_or_update_download_popup(&mut self, dl_id: u64, force_show: bool, auto_hide_ms: Option<u32>) {
+        let already_visible = unsafe { IsWindowVisible(self.download_popup).as_bool() };
+        if !force_show && (!already_visible || self.download_popup_id != Some(dl_id)) {
+            return;
+        }
+        let completed = {
+            let cfg = self.config.borrow();
+            let Some(rec) = cfg.downloads.iter().find(|d| d.id == dl_id) else {
+                return;
+            };
+            rec.state == "completed"
+        };
+
+        self.download_popup_id = Some(dl_id);
+
+        // Only float the popup when LiteBrowser RS is the active foreground window
+        // (never overlap other applications; toolbar dot + shake still notify when returning!)
+        let is_fg = unsafe {
+            let fg = GetForegroundWindow();
+            fg == self.hwnd || fg == self.download_popup || fg == self.suggest_popup
+        };
+        if !is_fg {
+            self.hide_download_popup();
+            return;
+        }
+
+        let pw = self.scale(316);
+        let ph = if completed {
+            self.scale(104)
+        } else {
+            self.scale(72)
+        };
+
+        let anchor = self
+            .hit_rects
+            .iter()
+            .find(|b| b.target == HitTarget::Downloads)
+            .map(|b| b.rect);
+        let mut pt = if let Some(ar) = anchor {
+            POINT {
+                x: ar.right,
+                y: ar.bottom + self.scale(6),
+            }
+        } else {
+            let mut cr = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut cr);
+            }
+            POINT {
+                x: cr.right - self.scale(48),
+                y: self.tab_bar_height() + self.nav_bar_height() + self.scale(6),
+            }
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let mut px = pt.x - pw;
+        let mut py = pt.y;
+        unsafe {
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let wa = mi.rcWork;
+                if px + pw > wa.right - 8 {
+                    px = wa.right - pw - 8;
+                }
+                if px < wa.left + 8 {
+                    px = wa.left + 8;
+                }
+                if py + ph > wa.bottom - 8 {
+                    py = (wa.bottom - ph - 8).max(wa.top + 8);
+                }
+            }
+            let _ = MoveWindow(self.download_popup, px, py, pw, ph, true);
+            let _ = ShowWindow(self.download_popup, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(self.download_popup, None, false);
+            if let Some(ms) = auto_hide_ms {
+                let _ = SetTimer(self.hwnd, TIMER_DL_POPUP, ms, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_DL_POPUP);
+            }
+        }
+    }
+
+    fn paint_download_popup(&self) {
+        let Some(dl_id) = self.download_popup_id else {
+            return;
+        };
+        let dl_opt = self
+            .config
+            .borrow()
+            .downloads
+            .iter()
+            .find(|d| d.id == dl_id)
+            .cloned();
+        let Some(dl) = dl_opt else {
+            return;
+        };
+
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.download_popup, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(self.download_popup, &mut rc);
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            SetBkMode(mem_dc, TRANSPARENT);
+
+            let bg = rgb(24, 25, 34);
+            fill_solid(mem_dc, rc, bg);
+
+            // Crisp 1px outer border
+            let border_pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+            let old_p = SelectObject(mem_dc, border_pen);
+            let _ = MoveToEx(mem_dc, 0, 0, None);
+            let _ = LineTo(mem_dc, w - 1, 0);
+            let _ = LineTo(mem_dc, w - 1, h - 1);
+            let _ = LineTo(mem_dc, 0, h - 1);
+            let _ = LineTo(mem_dc, 0, 0);
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(border_pen);
+
+            let completed = dl.state == "completed";
+            let interrupted = dl.state == "interrupted";
+            let (close_r, open_r, folder_r) = self.download_popup_rects(w, h, completed);
+
+            // Left circular status badge
+            let pad = self.scale(12);
+            let badge_sz = self.scale(30);
+            let badge_r = RECT {
+                left: pad,
+                top: self.scale(12),
+                right: pad + badge_sz,
+                bottom: self.scale(12) + badge_sz,
+            };
+            let badge_bg = if completed {
+                rgb(32, 168, 102)
+            } else if interrupted {
+                rgb(176, 56, 68)
+            } else {
+                COL_ACCENT_DARK
+            };
+            draw_rounded_pill(mem_dc, badge_r, badge_bg, badge_bg, badge_sz);
+            if completed {
+                draw_text(
+                    mem_dc,
+                    "\u{2713}",
+                    badge_r,
+                    self.font_bold,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            } else if interrupted {
+                draw_text(
+                    mem_dc,
+                    RI_CLOSE,
+                    badge_r,
+                    self.font_icon_sm,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            } else {
+                draw_text(
+                    mem_dc,
+                    RI_ARROW_DOWN,
+                    badge_r,
+                    self.font_icon_sm,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // Close button (top-right)
+            if self.download_popup_hover == 3 {
+                draw_rounded_pill(mem_dc, close_r, COL_TAB_HOVER, COL_TAB_HOVER, self.scale(6));
+            }
+            draw_text(
+                mem_dc,
+                RI_CLOSE,
+                close_r,
+                self.font_icon_sm,
+                COL_TEXT_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Title (filename) + subtitle
+            let text_l = badge_r.right + self.scale(10);
+            let text_r = (close_r.left - self.scale(6)).max(text_l + self.scale(40));
+            let title_r = RECT {
+                left: text_l,
+                top: self.scale(10),
+                right: text_r,
+                bottom: self.scale(28),
+            };
+            draw_text(
+                mem_dc,
+                &dl.filename,
+                title_r,
+                self.font_bold,
+                COL_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            let (sub_text, sub_col, pct) = if completed {
+                let sz = if dl.total_bytes > 0 {
+                    dl.total_bytes
+                } else {
+                    dl.received_bytes
+                };
+                let label = if sz > 0 {
+                    format!("Downloaded  ·  {}", format_bytes_human(sz))
+                } else {
+                    "Downloaded".to_string()
+                };
+                (label, rgb(78, 220, 144), 1.0_f64)
+            } else if interrupted {
+                ("Download interrupted".to_string(), rgb(240, 114, 122), 1.0_f64)
+            } else if dl.total_bytes > 0 {
+                let p = (dl.received_bytes as f64 / dl.total_bytes as f64).clamp(0.0, 1.0);
+                (
+                    format!(
+                        "Downloading  ·  {:.0}% ({} / {})",
+                        p * 100.0,
+                        format_bytes_human(dl.received_bytes),
+                        format_bytes_human(dl.total_bytes)
+                    ),
+                    COL_TEXT_MUTED,
+                    p,
+                )
+            } else {
+                let label = if dl.received_bytes > 0 {
+                    format!("Downloading  ·  {}", format_bytes_human(dl.received_bytes))
+                } else {
+                    "Starting download...".to_string()
+                };
+                (label, COL_TEXT_MUTED, 0.35_f64)
+            };
+
+            let sub_r = RECT {
+                left: text_l,
+                top: self.scale(28),
+                right: w - pad,
+                bottom: self.scale(44),
+            };
+            draw_text(
+                mem_dc,
+                &sub_text,
+                sub_r,
+                self.font_small,
+                sub_col,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            // Progress bar
+            let bar_y = self.scale(52);
+            let bar_h = self.scale(5).max(4);
+            let track_r = RECT {
+                left: pad,
+                top: bar_y,
+                right: w - pad,
+                bottom: bar_y + bar_h,
+            };
+            draw_rounded_pill(mem_dc, track_r, rgb(42, 44, 58), rgb(42, 44, 58), bar_h);
+            let fill_w = (((track_r.right - track_r.left) as f64 * pct).round() as i32)
+                .max(if pct > 0.0 { bar_h } else { 0 });
+            if fill_w > 0 {
+                let fill_r = RECT {
+                    left: track_r.left,
+                    top: track_r.top,
+                    right: (track_r.left + fill_w).min(track_r.right),
+                    bottom: track_r.bottom,
+                };
+                let fill_col = if completed {
+                    rgb(46, 213, 128)
+                } else if interrupted {
+                    rgb(214, 72, 82)
+                } else {
+                    COL_ACCENT_DARK
+                };
+                draw_rounded_pill(mem_dc, fill_r, fill_col, fill_col, bar_h);
+            }
+
+            // Action buttons when completed: [Open File] [Show in Folder]
+            if completed {
+                let open_bg = if self.download_popup_hover == 1 {
+                    rgb(38, 166, 112)
+                } else {
+                    COL_ACCENT_ADBLOCK
+                };
+                draw_rounded_pill(mem_dc, open_r, open_bg, open_bg, self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "Open File",
+                    open_r,
+                    self.font_small,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let folder_bg = if self.download_popup_hover == 2 {
+                    COL_TAB_HOVER
+                } else {
+                    COL_PILL_BG
+                };
+                draw_rounded_pill(mem_dc, folder_r, folder_bg, COL_BORDER, self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "Show in Folder",
+                    folder_r,
+                    self.font_small,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(mem_bmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = EndPaint(self.download_popup, &ps);
+        }
+    }
+
+    fn hit_test_download_popup(&self, x: i32, y: i32) -> u8 {
+        let Some(dl_id) = self.download_popup_id else {
+            return 0;
+        };
+        let completed = self
+            .config
+            .borrow()
+            .downloads
+            .iter()
+            .find(|d| d.id == dl_id)
+            .map(|d| d.state == "completed")
+            .unwrap_or(false);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.download_popup, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let (close_r, open_r, folder_r) = self.download_popup_rects(w, h, completed);
+        if pt_in_rect(x, y, close_r) {
+            3
+        } else if completed && pt_in_rect(x, y, open_r) {
+            1
+        } else if completed && pt_in_rect(x, y, folder_r) {
+            2
+        } else {
+            4
+        }
+    }
+
+    fn handle_download_popup_click(&mut self, x: i32, y: i32) {
+        let zone = self.hit_test_download_popup(x, y);
+        let path_opt = self.download_popup_id.and_then(|id| {
+            self.config
+                .borrow()
+                .downloads
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.path.clone())
+        });
+        self.hide_download_popup();
+        match zone {
+            3 => {} // Dismiss only
+            1 => {
+                self.download_unread_dot = false;
+                self.repaint();
+                if let Some(p) = path_opt {
+                    if !p.is_empty() && std::path::Path::new(&p).exists() {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &p])
+                            .spawn();
+                    } else {
+                        self.set_toast("File not found");
+                    }
+                }
+            }
+            2 => {
+                self.download_unread_dot = false;
+                self.repaint();
+                if let Some(p) = path_opt {
+                    if !p.is_empty() && std::path::Path::new(&p).exists() {
+                        let _ = std::process::Command::new("explorer")
+                            .arg(format!("/select,{}", p))
+                            .spawn();
+                    } else {
+                        self.open_downloads_tab();
+                    }
+                }
+            }
+            _ => {
+                self.open_downloads_tab();
+            }
         }
     }
 
@@ -2978,7 +3479,9 @@ impl BrowserApp {
             let mut q = self.events.borrow_mut();
             for ev in q.drain(..) {
                 let tid = ev.tab_id();
-                if self.tabs.iter().any(|t| t.id == tid) {
+                if self.tabs.iter().any(|t| t.id == tid)
+                    || matches!(ev, WebViewEvent::DownloadUpdated { .. })
+                {
                     mine.push(ev);
                 } else {
                     others.push(ev);
@@ -3189,10 +3692,17 @@ impl BrowserApp {
                             let _ = SetTimer(self.hwnd, TIMER_DL_SHAKE, 16, None);
                         }
                         self.set_toast(format!("Downloaded {}", truncate_str(&filename, 18)));
+                        self.show_or_update_download_popup(id, true, Some(6000));
                     } else if is_new {
                         self.set_toast(format!("Downloading {}", truncate_str(&filename, 18)));
+                        self.show_or_update_download_popup(id, true, None);
                     } else if effective_state == "interrupted" {
                         self.set_toast("Download interrupted");
+                        self.show_or_update_download_popup(id, true, Some(4000));
+                    } else if unsafe { IsWindowVisible(self.download_popup).as_bool() }
+                        && self.download_popup_id == Some(id)
+                    {
+                        self.show_or_update_download_popup(id, false, None);
                     }
                     if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
                         self.refresh_internal_tab(idx);
@@ -3947,6 +4457,7 @@ impl BrowserApp {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
+        self.hide_download_popup();
         self.download_unread_dot = false;
         self.repaint();
         self.active_menu_target = Some(HitTarget::Downloads);
@@ -6393,6 +6904,7 @@ impl Drop for BrowserApp {
         }
         unsafe {
             let _ = DestroyWindow(self.suggest_popup);
+            let _ = DestroyWindow(self.download_popup);
             let _ = DestroyWindow(self.drag_ghost);
             let _ = DestroyWindow(self.palette_popup);
             let _ = DeleteObject(self.font_ui);
@@ -6589,7 +7101,10 @@ unsafe extern "system" fn popup_wnd_proc(
     let app = &mut *ptr;
     match msg {
         WM_ERASEBKGND => {
-            if hwnd == app.suggest_popup || hwnd == app.drag_ghost {
+            if hwnd == app.suggest_popup
+                || hwnd == app.download_popup
+                || hwnd == app.drag_ghost
+            {
                 return LRESULT(1);
             }
             let hdc = HDC(wparam.0 as _);
@@ -6602,8 +7117,28 @@ unsafe extern "system" fn popup_wnd_proc(
             app.paint_suggest_popup();
             LRESULT(0)
         }
+        WM_PAINT if hwnd == app.download_popup => {
+            app.paint_download_popup();
+            LRESULT(0)
+        }
         WM_PAINT if hwnd == app.drag_ghost => {
             app.paint_drag_ghost();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if hwnd == app.download_popup => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let hit = app.hit_test_download_popup(x, y);
+            if hit != app.download_popup_hover {
+                app.download_popup_hover = hit;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN if hwnd == app.download_popup => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.handle_download_popup_click(x, y);
             LRESULT(0)
         }
         WM_MOUSEMOVE if hwnd == app.suggest_popup => {
@@ -6904,6 +7439,8 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_DL_SHAKE);
                 }
                 app.repaint();
+            } else if wparam.0 == TIMER_DL_POPUP {
+                app.hide_download_popup();
             }
             LRESULT(0)
         }
@@ -7005,7 +7542,10 @@ unsafe extern "system" fn wnd_proc(
             let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
             if state == WA_INACTIVE {
                 let other = HWND(lparam.0 as _);
-                if other != app.suggest_popup && other != app.palette_popup {
+                if other != app.suggest_popup
+                    && other != app.palette_popup
+                    && other != app.download_popup
+                {
                     app.hide_popups();
                 }
             } else if !minimized {
@@ -7512,5 +8052,25 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         format!("{}...", prefix)
     } else {
         prefix
+    }
+}
+
+fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
     }
 }

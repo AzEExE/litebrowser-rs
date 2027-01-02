@@ -1,11 +1,9 @@
-## What's New in v0.1.8
+## What's New in v0.1.9
 
-### Major Binary Size & RAM Diet (−35% Smaller Executable, −12–16 MB Shell RAM)
-- **Native Windows WinHTTP (`winhttp.dll`):** Replaced the bundled `ureq` / `ring` / `rustls` / duplicate `webpki-roots` HTTP+TLS stack with a lean native WinHTTP client (`src/http.rs`) using Windows 11's built-in Schannel TLS, system root certificates, system proxy, and transparent gzip/deflate decompression. Eliminated all duplicate runtime crates and cut **~1.2 MB** off the executable.
-- **Subsetted Remix Icon Font (`570 KB` → `4.2 KB`):** Trimmed the embedded `remixicon.ttf` down to only the 24 UI glyphs actually used (**−565 KB**) and shared a single process-wide GDI font handle across all browser windows instead of loading a new copy per torn-off window.
-- **Compact Hashed Malware Blocklist (−12–16 MB Shell RAM):** Replaced `HashSet<String>` (~150k+ heap-allocated domain strings) with a sorted, deduplicated `Vec<u64>` of 64-bit FNV-1a hashes (~1.2 MB) with `binary_search` parent-domain matching, and fixed double-counting in the loaded rule counter.
-- **Final Binary Size:** Dropped from **~5.1 MB** down to **~3.3 MB** (`3.32 MB`).
-
-### Security & Cleanup Fixes
-- **Fixed URLHaus False-Positive Domain Blocks (e.g., `github.com`):** Path-specific malicious URLs in `urlhaus-filter-online.txt` (such as `||github.com/attacker/payload.exe^`) are now routed to `adblock-rust` for exact URL/path matching instead of stripping the path and blocking the entire platform domain.
-- **Dead Code & Duplicate Cleanup:** Removed unreachable duplicate shortcut branches in `omnibox_subclass_proc`, unused `last_anim_boot_time` config field, leftover `--detach`/`--window-x=`/`--window-y=` CLI flags, and unified 3 duplicate URL-encoding helpers into one shared function.
+### Download Tracking Fixes & Native Dark Download Popup
+- **Fixed Download ID Collisions After Restart:** Seeded the monotonic download ID counter past the highest saved ID in `config.json` on startup so new downloads after restarting never collide with older completed records, always appear at the top of the Downloads list (`Ctrl+J` and toolbar popup), and reliably trigger completion indicators. Also marks any stale in-progress records from crashed sessions as interrupted on startup.
+- **Reliable Download Lifecycle & Completion Tracking:** Kept active `ICoreWebView2DownloadOperation` COM instances alive until `COMPLETED` / `INTERRUPTED`, handled instant/small/`blob:` downloads that finish immediately after starting, and ensured download updates are always processed even if the originating tab closes.
+- **Native Dark Floating Download Popup:** Added a lightweight, non-activating (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) dark download bubble anchored directly under the Downloads toolbar button (works in both horizontal and vertical tab modes):
+  - Displays live download progress (`Downloading · XX% (X MB / Y MB)`) and a rounded progress bar while downloading.
+  - Transitions on completion to a crisp emerald **`Downloaded`** card with checkmark, file size, and clickable **`Open File`** / **`Show in Folder`** buttons (auto-hides after 6 seconds while keeping the emerald badge dot and 480 ms shake animation on the Downloads icon).
+  - Only pops up when LiteBrowser RS is the foreground window and hides automatically on Alt+Tab, move, or resize so it never overlaps other apps.
