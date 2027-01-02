@@ -1,8 +1,45 @@
+use crate::config::AppConfig;
 use std::collections::HashSet;
-use windows::core::{w, GUID, HRESULT, Interface, PROPVARIANT};
+use std::path::PathBuf;
+use windows::core::{w, GUID, HRESULT, HSTRING, Interface, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
-use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHChangeNotify, SetCurrentProcessExplicitAppUserModelID, ShellLink,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+const KEY_WRITE: u32 = 0x20006;
+const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegCreateKeyExW(
+        hkey: isize,
+        lp_sub_key: *const u16,
+        reserved: u32,
+        lp_class: *const u16,
+        dw_options: u32,
+        sam_desired: u32,
+        lp_security_attributes: *const std::ffi::c_void,
+        phk_result: *mut isize,
+        lpdw_disposition: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: isize,
+        lp_value_name: *const u16,
+        reserved: u32,
+        dw_type: u32,
+        lp_data: *const u8,
+        cb_data: u32,
+    ) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -44,6 +81,174 @@ const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
 pub fn init_app_user_model_id() {
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("LiteBrowserRS.Browser"));
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn reg_set_sz(subkey: &str, name: &str, value: &str) {
+    let sk = to_wide_null(subkey);
+    let mut hkey: isize = 0;
+    if RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        sk.as_ptr(),
+        0,
+        std::ptr::null(),
+        0,
+        KEY_WRITE,
+        std::ptr::null(),
+        &mut hkey,
+        std::ptr::null_mut(),
+    ) == 0
+    {
+        let vn = to_wide_null(name);
+        let vv = to_wide_null(value);
+        let _ = RegSetValueExW(
+            hkey,
+            vn.as_ptr(),
+            0,
+            REG_SZ,
+            vv.as_ptr() as *const u8,
+            (vv.len() * 2) as u32,
+        );
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+unsafe fn reg_set_dword(subkey: &str, name: &str, value: u32) {
+    let sk = to_wide_null(subkey);
+    let mut hkey: isize = 0;
+    if RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        sk.as_ptr(),
+        0,
+        std::ptr::null(),
+        0,
+        KEY_WRITE,
+        std::ptr::null(),
+        &mut hkey,
+        std::ptr::null_mut(),
+    ) == 0
+    {
+        let vn = to_wide_null(name);
+        let _ = RegSetValueExW(
+            hkey,
+            vn.as_ptr(),
+            0,
+            REG_DWORD,
+            &value as *const u32 as *const u8,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+/// Registers LiteBrowser RS's AppUserModelID (`LiteBrowserRS.Browser`), PNG icon, and per-user
+/// Start Menu shortcut so Windows 11 SMTC media controls, Quick Settings, notifications, and
+/// Taskbar/Shell always display "LiteBrowser RS" and our icon instead of "Unknown app".
+/// Runs silently under HKCU / %LOCALAPPDATA% / %APPDATA% (no admin rights, ~1 ms).
+pub fn ensure_windows_app_identity() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let exe_dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // 1. Materialize crisp 512x512 PNG icon in %LOCALAPPDATA%\LiteBrowserRS\app_icon.png
+    let icon_png_path = AppConfig::data_dir().join("app_icon.png");
+    let need_icon = std::fs::metadata(&icon_png_path)
+        .map(|m| m.len() != APP_ICON_PNG.len() as u64)
+        .unwrap_or(true);
+    if need_icon {
+        let _ = std::fs::write(&icon_png_path, APP_ICON_PNG);
+    }
+    let icon_png_str = icon_png_path.to_string_lossy().to_string();
+
+    // 2. Register HKCU\Software\Classes\AppUserModelId\LiteBrowserRS.Browser + Applications entry
+    let aumid_key = format!("Software\\Classes\\AppUserModelId\\{}", APP_USER_MODEL_ID);
+    unsafe {
+        reg_set_sz(&aumid_key, "DisplayName", "LiteBrowser RS");
+        reg_set_sz(&aumid_key, "IconUri", &icon_png_str);
+        reg_set_sz(&aumid_key, "IconBackgroundColor", "0");
+        reg_set_dword(&aumid_key, "ShowInSettings", 1);
+
+        let app_key = "Software\\Classes\\Applications\\litebrowser-rs.exe";
+        reg_set_sz(app_key, "FriendlyAppName", "LiteBrowser RS");
+        reg_set_sz(
+            &format!("{}\\DefaultIcon", app_key),
+            "",
+            &format!("{},0", exe_str),
+        );
+    }
+
+    // 3. Create or update %APPDATA%\Microsoft\Windows\Start Menu\Programs\LiteBrowser RS.lnk
+    //    tagged with System.AppUserModel.ID = "LiteBrowserRS.Browser" (required by Windows 11 SMTC!)
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return;
+    };
+    let programs_dir = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs");
+    let _ = std::fs::create_dir_all(&programs_dir);
+    let lnk_path = programs_dir.join("LiteBrowser RS.lnk");
+
+    // Track last registered exe path in a tiny marker so we only rewrite the .lnk & notify Shell
+    // on first run or if the user moved litebrowser-rs.exe to a new folder.
+    let marker_path = AppConfig::data_dir().join("shell_identity_exe.txt");
+    let already_current = lnk_path.exists()
+        && std::fs::read_to_string(&marker_path)
+            .map(|s| s.trim() == exe_str)
+            .unwrap_or(false);
+    if already_current {
+        return;
+    }
+
+    unsafe {
+        let Ok(link): windows::core::Result<IShellLinkW> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        let exe_h = HSTRING::from(exe_str.as_str());
+        let dir_h = HSTRING::from(exe_dir.as_str());
+        let desc_h = HSTRING::from("LiteBrowser RS — Low-RAM Windows 11 Browser");
+        let _ = link.SetPath(&exe_h);
+        if !exe_dir.is_empty() {
+            let _ = link.SetWorkingDirectory(&dir_h);
+        }
+        let _ = link.SetDescription(&desc_h);
+        let _ = link.SetIconLocation(&exe_h, 0);
+
+        if let Ok(store) = link.cast::<IPropertyStore>() {
+            let app_id = PROPVARIANT::from(APP_USER_MODEL_ID);
+            let _ = store.SetValue(&PKEY_APPUSERMODEL_ID, &app_id);
+
+            let name = PROPVARIANT::from("LiteBrowser RS");
+            let _ = store.SetValue(&PKEY_APPUSERMODEL_RELAUNCH_NAME, &name);
+
+            let icon_res = PROPVARIANT::from(format!("{},0", exe_str).as_str());
+            let _ = store.SetValue(&PKEY_APPUSERMODEL_RELAUNCH_ICON, &icon_res);
+
+            let cmd = PROPVARIANT::from(format!("\"{}\"", exe_str).as_str());
+            let _ = store.SetValue(&PKEY_APPUSERMODEL_RELAUNCH_COMMAND, &cmd);
+
+            let _ = store.Commit();
+        }
+
+        if let Ok(persist) = link.cast::<IPersistFile>() {
+            let lnk_w = to_wide_null(&lnk_path.to_string_lossy());
+            if persist.Save(PCWSTR(lnk_w.as_ptr()), true).is_ok() {
+                let _ = std::fs::write(&marker_path, &exe_str);
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            }
+        }
     }
 }
 

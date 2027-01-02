@@ -30,7 +30,8 @@ use crate::memory::{
     disable_eco_qos, sample_memory_stats, trim_idle_working_sets, MemoryStats,
 };
 use crate::pip_group::{
-    adopt_pip_windows, apply_app_identity_to_window, init_app_user_model_id,
+    adopt_pip_windows, apply_app_identity_to_window, ensure_windows_app_identity,
+    init_app_user_model_id,
 };
 use crate::suggest::{spawn_search_suggest, RemoteSuggestResult};
 use crate::tabs::{ClosedTab, Tab, TabState};
@@ -7256,6 +7257,7 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        ensure_windows_app_identity();
 
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name = w!("LiteBrowserRSWindowClass");
