@@ -41,11 +41,11 @@ use crate::vault::{
     VAULT_AUTH_VERIFIED,
 };
 use crate::webview::{
-    apply_dark_mode_live, attach_download_tracking, create_tab_webview, import_netscape_cookies,
-    init_webview_environment, navigate_or_internal, resume_webview, seed_download_id,
-    show_webview, soft_sleep_webview, sync_adblock_resource_filters, toggle_reader_mode,
-    toggle_tab_mute, try_enter_pip_then_hide, try_exit_pip_on_focus, EventQueue, WebViewEvent,
-    SHORTCUT_BACK,
+    apply_dark_mode_live, attach_download_tracking, cancel_active_download, create_tab_webview,
+    import_netscape_cookies, init_webview_environment, navigate_or_internal, resume_webview,
+    seed_download_id, show_webview, soft_sleep_webview, sync_adblock_resource_filters,
+    toggle_reader_mode, toggle_tab_mute, try_enter_pip_then_hide, try_exit_pip_on_focus,
+    EventQueue, WebViewEvent, SHORTCUT_BACK,
     SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
     SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
     SHORTCUT_NEW_TAB, SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
@@ -217,6 +217,7 @@ const CMD_SEARCH_ENGINE_BASE: u32 = 2000;
 const CMD_BOOKMARK_BASE: u32 = 3000;
 const CMD_HISTORY_BASE: u32 = 4000;
 const CMD_DL_OPEN_BASE: u32 = 5000;
+const CMD_DL_CANCEL_BASE: u32 = 5200;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -1112,7 +1113,64 @@ impl BrowserApp {
         }
     }
 
-    fn download_popup_rects(&self, w: i32, h: i32, completed: bool) -> (RECT, RECT, RECT) {
+    fn push_download_update_to_tabs(&self, rec: &DownloadRecord) {
+        let Ok(json) = serde_json::to_string(rec) else {
+            return;
+        };
+        let script = HSTRING::from(format!(
+            "if(window.__updateDownload){{window.__updateDownload({});}}",
+            json
+        ));
+        for tab in &self.tabs {
+            if tab.url == "lite://downloads" {
+                if let Some(wv) = &tab.webview {
+                    unsafe {
+                        let _ = wv.ExecuteScript(&script, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_on_downloads_tabs(&self, js: &str) {
+        let script = HSTRING::from(js);
+        for tab in &self.tabs {
+            if tab.url == "lite://downloads" {
+                if let Some(wv) = &tab.webview {
+                    unsafe {
+                        let _ = wv.ExecuteScript(&script, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_download_by_id(&mut self, id: u64) {
+        let _ = cancel_active_download(id);
+        let updated_rec = {
+            let mut cfg = self.config.borrow_mut();
+            let mut out = None;
+            if let Some(dl) = cfg.downloads.iter_mut().find(|d| d.id == id) {
+                if dl.state == "downloading" {
+                    dl.state = "interrupted".to_string();
+                    out = Some(dl.clone());
+                }
+            }
+            if out.is_some() {
+                cfg.save();
+            }
+            out
+        };
+        if let Some(rec) = updated_rec {
+            self.push_download_update_to_tabs(&rec);
+        }
+        if self.download_popup_id == Some(id) {
+            self.show_or_update_download_popup(id, true, Some(2500));
+        }
+        self.repaint();
+    }
+
+    fn download_popup_rects(&self, w: i32, h: i32, has_buttons: bool) -> (RECT, RECT, RECT) {
         let pad = self.scale(12);
         let close_sz = self.scale(22);
         let close_r = RECT {
@@ -1121,26 +1179,26 @@ impl BrowserApp {
             right: w - pad,
             bottom: self.scale(10) + close_sz,
         };
-        if !completed {
+        if !has_buttons {
             return (close_r, RECT::default(), RECT::default());
         }
         let btn_h = self.scale(26);
         let btn_y = h - self.scale(10) - btn_h;
         let gap = self.scale(8);
         let btn_w = (w - pad * 2 - gap) / 2;
-        let open_r = RECT {
+        let btn1_r = RECT {
             left: pad,
             top: btn_y,
             right: pad + btn_w,
             bottom: btn_y + btn_h,
         };
-        let folder_r = RECT {
-            left: open_r.right + gap,
+        let btn2_r = RECT {
+            left: btn1_r.right + gap,
             top: btn_y,
             right: w - pad,
             bottom: btn_y + btn_h,
         };
-        (close_r, open_r, folder_r)
+        (close_r, btn1_r, btn2_r)
     }
 
     fn show_or_update_download_popup(&mut self, dl_id: u64, force_show: bool, auto_hide_ms: Option<u32>) {
@@ -1148,12 +1206,12 @@ impl BrowserApp {
         if !force_show && (!already_visible || self.download_popup_id != Some(dl_id)) {
             return;
         }
-        let completed = {
+        let has_buttons = {
             let cfg = self.config.borrow();
             let Some(rec) = cfg.downloads.iter().find(|d| d.id == dl_id) else {
                 return;
             };
-            rec.state == "completed"
+            rec.state == "completed" || rec.state == "downloading"
         };
 
         self.download_popup_id = Some(dl_id);
@@ -1170,7 +1228,7 @@ impl BrowserApp {
         }
 
         let pw = self.scale(316);
-        let ph = if completed {
+        let ph = if has_buttons {
             self.scale(104)
         } else {
             self.scale(72)
@@ -1273,8 +1331,10 @@ impl BrowserApp {
             let _ = DeleteObject(border_pen);
 
             let completed = dl.state == "completed";
+            let downloading = dl.state == "downloading";
             let interrupted = dl.state == "interrupted";
-            let (close_r, open_r, folder_r) = self.download_popup_rects(w, h, completed);
+            let (close_r, btn1_r, btn2_r) =
+                self.download_popup_rects(w, h, completed || downloading);
 
             // Left circular status badge
             let pad = self.scale(12);
@@ -1366,7 +1426,7 @@ impl BrowserApp {
                 };
                 (label, rgb(78, 220, 144), 1.0_f64)
             } else if interrupted {
-                ("Download interrupted".to_string(), rgb(240, 114, 122), 1.0_f64)
+                ("Download canceled".to_string(), rgb(240, 114, 122), 1.0_f64)
             } else if dl.total_bytes > 0 {
                 let p = (dl.received_bytes as f64 / dl.total_bytes as f64).clamp(0.0, 1.0);
                 (
@@ -1432,18 +1492,18 @@ impl BrowserApp {
                 draw_rounded_pill(mem_dc, fill_r, fill_col, fill_col, bar_h);
             }
 
-            // Action buttons when completed: [Open File] [Show in Folder]
+            // Action buttons: [Open File] [Show in Folder] when completed, or [Cancel] [All Downloads] while downloading
             if completed {
                 let open_bg = if self.download_popup_hover == 1 {
                     rgb(38, 166, 112)
                 } else {
                     COL_ACCENT_ADBLOCK
                 };
-                draw_rounded_pill(mem_dc, open_r, open_bg, open_bg, self.scale(6));
+                draw_rounded_pill(mem_dc, btn1_r, open_bg, open_bg, self.scale(6));
                 draw_text(
                     mem_dc,
                     "Open File",
-                    open_r,
+                    btn1_r,
                     self.font_small,
                     COL_TEXT,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1454,11 +1514,41 @@ impl BrowserApp {
                 } else {
                     COL_PILL_BG
                 };
-                draw_rounded_pill(mem_dc, folder_r, folder_bg, COL_BORDER, self.scale(6));
+                draw_rounded_pill(mem_dc, btn2_r, folder_bg, COL_BORDER, self.scale(6));
                 draw_text(
                     mem_dc,
                     "Show in Folder",
-                    folder_r,
+                    btn2_r,
+                    self.font_small,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            } else if downloading {
+                let cancel_bg = if self.download_popup_hover == 1 {
+                    rgb(86, 34, 46)
+                } else {
+                    rgb(58, 28, 36)
+                };
+                draw_rounded_pill(mem_dc, btn1_r, cancel_bg, rgb(107, 37, 50), self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "Cancel",
+                    btn1_r,
+                    self.font_small,
+                    rgb(255, 146, 158),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let all_bg = if self.download_popup_hover == 2 {
+                    COL_TAB_HOVER
+                } else {
+                    COL_PILL_BG
+                };
+                draw_rounded_pill(mem_dc, btn2_r, all_bg, COL_BORDER, self.scale(6));
+                draw_text(
+                    mem_dc,
+                    "All Downloads",
+                    btn2_r,
                     self.font_small,
                     COL_TEXT,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1477,13 +1567,13 @@ impl BrowserApp {
         let Some(dl_id) = self.download_popup_id else {
             return 0;
         };
-        let completed = self
+        let has_buttons = self
             .config
             .borrow()
             .downloads
             .iter()
             .find(|d| d.id == dl_id)
-            .map(|d| d.state == "completed")
+            .map(|d| d.state == "completed" || d.state == "downloading")
             .unwrap_or(false);
         let mut rc = RECT::default();
         unsafe {
@@ -1491,12 +1581,12 @@ impl BrowserApp {
         }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-        let (close_r, open_r, folder_r) = self.download_popup_rects(w, h, completed);
+        let (close_r, btn1_r, btn2_r) = self.download_popup_rects(w, h, has_buttons);
         if pt_in_rect(x, y, close_r) {
             3
-        } else if completed && pt_in_rect(x, y, open_r) {
+        } else if has_buttons && pt_in_rect(x, y, btn1_r) {
             1
-        } else if completed && pt_in_rect(x, y, folder_r) {
+        } else if has_buttons && pt_in_rect(x, y, btn2_r) {
             2
         } else {
             4
@@ -1505,41 +1595,54 @@ impl BrowserApp {
 
     fn handle_download_popup_click(&mut self, x: i32, y: i32) {
         let zone = self.hit_test_download_popup(x, y);
-        let path_opt = self.download_popup_id.and_then(|id| {
+        let dl_info = self.download_popup_id.and_then(|id| {
             self.config
                 .borrow()
                 .downloads
                 .iter()
                 .find(|d| d.id == id)
-                .map(|d| d.path.clone())
+                .map(|d| (id, d.state.clone(), d.path.clone()))
         });
+        let Some((id, state, p)) = dl_info else {
+            self.hide_download_popup();
+            return;
+        };
+
+        if state == "downloading" {
+            match zone {
+                3 => self.hide_download_popup(),
+                1 => self.cancel_download_by_id(id),
+                _ => {
+                    self.hide_download_popup();
+                    self.open_downloads_tab();
+                }
+            }
+            return;
+        }
+
         self.hide_download_popup();
         match zone {
             3 => {} // Dismiss only
             1 => {
                 self.download_unread_dot = false;
                 self.repaint();
-                if let Some(p) = path_opt {
-                    if !p.is_empty() && std::path::Path::new(&p).exists() {
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &p])
-                            .spawn();
-                    } else {
-                        self.set_toast("File not found");
-                    }
+                if !p.is_empty() && std::path::Path::new(&p).exists() {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &p])
+                        .spawn();
+                } else {
+                    self.set_toast("File not found");
                 }
             }
             2 => {
                 self.download_unread_dot = false;
                 self.repaint();
-                if let Some(p) = path_opt {
-                    if !p.is_empty() && std::path::Path::new(&p).exists() {
-                        let _ = std::process::Command::new("explorer")
-                            .arg(format!("/select,{}", p))
-                            .spawn();
-                    } else {
-                        self.open_downloads_tab();
-                    }
+                if !p.is_empty() && std::path::Path::new(&p).exists() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", p))
+                        .spawn();
+                } else {
+                    self.open_downloads_tab();
                 }
             }
             _ => {
@@ -3289,16 +3392,23 @@ impl BrowserApp {
                     }
                 }
             }
+            "cancel_download" => {
+                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    self.cancel_download_by_id(id);
+                }
+            }
             "delete_download_entry" => {
                 if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    let _ = cancel_active_download(id);
                     {
                         let mut cfg = self.config.borrow_mut();
                         cfg.downloads.retain(|d| d.id != id);
                         cfg.save();
                     }
-                    if let Some(idx) = tab_idx {
-                        self.refresh_internal_tab(idx);
-                    }
+                    self.exec_on_downloads_tabs(&format!(
+                        "if(window.__removeDownload){{window.__removeDownload({});}}",
+                        id
+                    ));
                 }
             }
             "clear_downloads" => {
@@ -3307,10 +3417,9 @@ impl BrowserApp {
                     cfg.downloads.retain(|d| d.state == "downloading");
                     cfg.save();
                 }
-                if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
-                    self.refresh_internal_tab(idx);
-                }
-                self.set_toast("Downloads cleared");
+                self.exec_on_downloads_tabs(
+                    "if(window.__clearDownloads){window.__clearDownloads();}",
+                );
             }
             "import_browser" => {
                 let bid = val.get("browser_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -3647,7 +3756,7 @@ impl BrowserApp {
                     };
                     let mut is_new = false;
                     let mut became_completed = false;
-                    {
+                    let snapshot = {
                         let mut cfg = self.config.borrow_mut();
                         if let Some(existing) = cfg.downloads.iter_mut().find(|d| d.id == id) {
                             existing.total_bytes = total_bytes;
@@ -3659,54 +3768,51 @@ impl BrowserApp {
                                 }
                                 existing.state = effective_state.clone();
                             }
+                            let snap = existing.clone();
+                            if became_completed || effective_state != "downloading" {
+                                cfg.save();
+                            }
+                            snap
                         } else {
                             is_new = true;
                             if effective_state == "completed" {
                                 became_completed = true;
                             }
-                            cfg.downloads.insert(
-                                0,
-                                DownloadRecord {
-                                    id,
-                                    filename: filename.clone(),
-                                    path,
-                                    url,
-                                    total_bytes,
-                                    received_bytes,
-                                    state: effective_state.clone(),
-                                    timestamp: now,
-                                },
-                            );
+                            let rec = DownloadRecord {
+                                id,
+                                filename: filename.clone(),
+                                path,
+                                url,
+                                total_bytes,
+                                received_bytes,
+                                state: effective_state.clone(),
+                                timestamp: now,
+                            };
+                            cfg.downloads.insert(0, rec.clone());
                             if cfg.downloads.len() > 100 {
                                 cfg.downloads.truncate(100);
                             }
-                        }
-                        if became_completed || effective_state != "downloading" || is_new {
                             cfg.save();
+                            rec
                         }
-                    }
+                    };
                     if became_completed {
                         self.download_unread_dot = true;
                         self.download_shake_start = Some(Instant::now());
                         unsafe {
                             let _ = SetTimer(self.hwnd, TIMER_DL_SHAKE, 16, None);
                         }
-                        self.set_toast(format!("Downloaded {}", truncate_str(&filename, 18)));
                         self.show_or_update_download_popup(id, true, Some(6000));
                     } else if is_new {
-                        self.set_toast(format!("Downloading {}", truncate_str(&filename, 18)));
                         self.show_or_update_download_popup(id, true, None);
                     } else if effective_state == "interrupted" {
-                        self.set_toast("Download interrupted");
-                        self.show_or_update_download_popup(id, true, Some(4000));
+                        self.show_or_update_download_popup(id, true, Some(3000));
                     } else if unsafe { IsWindowVisible(self.download_popup).as_bool() }
                         && self.download_popup_id == Some(id)
                     {
                         self.show_or_update_download_popup(id, false, None);
                     }
-                    if let Some(idx) = self.tabs.iter().position(|t| t.url == "lite://downloads") {
-                        self.refresh_internal_tab(idx);
-                    }
+                    self.push_download_update_to_tabs(&snapshot);
                     need_repaint = true;
                 }
                 WebViewEvent::DownloadConfirmRequested {
@@ -4418,23 +4524,25 @@ impl BrowserApp {
                                 "...".to_string()
                             }
                         }
-                        "interrupted" => "Failed".to_string(),
+                        "interrupted" => "Canceled".to_string(),
                         _ => "Done".to_string(),
                     };
                     let sc: &'static str = match dl.state.as_str() {
                         "completed" => "Open",
-                        "interrupted" => "Failed",
-                        _ => "Downloading",
+                        "interrupted" => "Canceled",
+                        _ => "Cancel",
                     };
                     let label = format!("{} ({})", truncate_str(&dl.filename, 26), status);
                     let id = if dl.state == "completed" {
                         CMD_DL_OPEN_BASE + i as u32
+                    } else if dl.state == "downloading" {
+                        CMD_DL_CANCEL_BASE + i as u32
                     } else {
                         CMD_DOWNLOADS
                     };
                     entries.push(DarkMenuEntry::check_item(
                         id,
-                        RI_ARROW_DOWN,
+                        if dl.state == "downloading" { RI_CLOSE } else { RI_ARROW_DOWN },
                         label,
                         sc,
                         dl.state == "completed",
@@ -4476,6 +4584,12 @@ impl BrowserApp {
         self.active_menu_target = None;
         if cmd == 0 {
             self.last_menu_dismiss = Some((HitTarget::Downloads, Instant::now()));
+        } else if cmd >= CMD_DL_CANCEL_BASE {
+            let idx = (cmd - CMD_DL_CANCEL_BASE) as usize;
+            let dl_id = self.config.borrow().downloads.get(idx).map(|d| d.id);
+            if let Some(id) = dl_id {
+                self.cancel_download_by_id(id);
+            }
         } else if cmd >= CMD_DL_OPEN_BASE {
             let idx = (cmd - CMD_DL_OPEN_BASE) as usize;
             let path = self.config.borrow().downloads.get(idx).map(|d| d.path.clone());
@@ -4705,7 +4819,7 @@ impl BrowserApp {
                         let _ = pd.deferral.Complete();
                     }
                     self.update_layout();
-                    self.set_toast("Download blocked");
+                    self.repaint();
                 }
             }
             HitTarget::BannerAllowPermission => {

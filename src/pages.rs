@@ -1303,7 +1303,7 @@ pub fn render_downloads_html(cfg: &AppConfig) -> String {
             }
             "interrupted" => (
                 "badge-err",
-                "Interrupted",
+                "Canceled",
                 format!(r#"<div class="sub">Download canceled or interrupted</div>"#),
             ),
             _ => {
@@ -1327,25 +1327,28 @@ pub fn render_downloads_html(cfg: &AppConfig) -> String {
                 r#"<button class="act" onclick='openFile({path_json})'>Open</button>
                    <button class="act" onclick='showFolder({path_json})'>Folder</button>"#
             )
+        } else if dl.state == "downloading" {
+            format!(r#"<button class="act cancel-btn" onclick='cancelDl({id})'>Cancel</button>"#, id = dl.id)
         } else {
             String::new()
         };
 
         rows.push_str(&format!(
-            r#"<div class="item" data-search="{search_blob}">
+            r#"<div class="item" id="dl-{id}" data-id="{id}" data-state="{st}" data-search="{search_blob}">
                 <div class="meta">
                     <div class="top-row">
                         <span class="title">{fname}</span>
                         <span class="badge {badge_cls}">{badge_txt}</span>
                     </div>
-                    {progress_html}
+                    <div class="progress-wrap">{progress_html}</div>
                 </div>
                 <div class="actions">
                     {open_btn}
                     <button class="del" title="Remove" onclick='deleteDl({id})'>&times;</button>
                 </div>
             </div>"#,
-            id = dl.id
+            id = dl.id,
+            st = escape_html(&dl.state)
         ));
     }
 
@@ -1463,6 +1466,12 @@ pub fn render_downloads_html(cfg: &AppConfig) -> String {
     cursor: pointer;
   }}
   .act:hover {{ background: #2f3246; }}
+  .cancel-btn {{
+    background: #3a1c24;
+    border-color: #6b2532;
+    color: #ff8e99;
+  }}
+  .cancel-btn:hover {{ background: #4d222d; }}
   .del {{
     background: transparent;
     border: none;
@@ -1491,14 +1500,127 @@ pub fn render_downloads_html(cfg: &AppConfig) -> String {
       <input id="q" class="search" type="search" placeholder="Search downloads by file name or URL..." autofocus oninput="filterList()" />
       <button class="danger" onclick="clearAll()">Clear List</button>
     </div>
-    <div class="list">{rows}</div>
+    <div class="list" id="dl-list">{rows}</div>
   </div>
   <script>
     function post(msg) {{ window.chrome.webview.postMessage(JSON.stringify(msg)); }}
     function openFile(path) {{ post({{ type: 'open_download_file', path }}); }}
     function showFolder(path) {{ post({{ type: 'show_download_folder', path }}); }}
+    function cancelDl(id) {{ post({{ type: 'cancel_download', id }}); }}
     function deleteDl(id) {{ post({{ type: 'delete_download_entry', id }}); }}
     function clearAll() {{ post({{ type: 'clear_downloads' }}); }}
+    function fmtBytes(b) {{
+      if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+      if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+      if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+      return b + ' B';
+    }}
+    function esc(s) {{
+      return String(s || '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }}
+    function buildInner(dl) {{
+      let badgeCls = 'badge-ok', badgeTxt = 'Downloaded', progHtml = '', actHtml = '';
+      if (dl.state === 'downloading') {{
+        const pct = dl.total_bytes > 0 ? Math.min(100, (dl.received_bytes / dl.total_bytes) * 100) : 0;
+        const sub = dl.total_bytes > 0
+          ? fmtBytes(dl.received_bytes) + ' / ' + fmtBytes(dl.total_bytes) + ' (' + Math.round(pct) + '%)'
+          : fmtBytes(dl.received_bytes) + ' downloaded';
+        badgeCls = 'badge-dl';
+        badgeTxt = 'Downloading';
+        progHtml = '<div class="bar"><div class="fill" style="width:' + pct.toFixed(1) + '%"></div></div><div class="sub">' + esc(sub) + '</div>';
+        actHtml = '<button class="act cancel-btn" onclick="cancelDl(' + dl.id + ')">Cancel</button>';
+      }} else if (dl.state === 'interrupted') {{
+        badgeCls = 'badge-err';
+        badgeTxt = 'Canceled';
+        progHtml = '<div class="sub">Download canceled or interrupted</div>';
+      }} else {{
+        const sz = dl.total_bytes > 0 ? fmtBytes(dl.total_bytes) : (dl.received_bytes > 0 ? fmtBytes(dl.received_bytes) : 'Saved');
+        progHtml = '<div class="sub">' + esc(sz) + ' &mdash; ' + esc(dl.url) + '</div>';
+        actHtml = '<button class="act" data-act="open">Open</button><button class="act" data-act="folder">Folder</button>';
+      }}
+      return {{ badgeCls, badgeTxt, progHtml, actHtml }};
+    }}
+    function wireActions(el, path) {{
+      const ob = el.querySelector('[data-act="open"]');
+      if (ob) ob.onclick = () => openFile(path);
+      const fb = el.querySelector('[data-act="folder"]');
+      if (fb) fb.onclick = () => showFolder(path);
+    }}
+    window.__updateDownload = function(dl) {{
+      const list = document.getElementById('dl-list');
+      if (!list) return;
+      const empty = list.querySelector('.empty');
+      if (empty) empty.remove();
+      const idStr = 'dl-' + dl.id;
+      let el = document.getElementById(idStr);
+      const parts = buildInner(dl);
+      if (!el) {{
+        el = document.createElement('div');
+        el.className = 'item';
+        el.id = idStr;
+        el.setAttribute('data-id', String(dl.id));
+        el.setAttribute('data-state', dl.state);
+        el.setAttribute('data-search', ((dl.filename || '') + ' ' + (dl.url || '')).toLowerCase());
+        el.innerHTML =
+          '<div class="meta">' +
+            '<div class="top-row"><span class="title">' + esc(dl.filename) + '</span>' +
+            '<span class="badge ' + parts.badgeCls + '">' + parts.badgeTxt + '</span></div>' +
+            '<div class="progress-wrap">' + parts.progHtml + '</div>' +
+          '</div>' +
+          '<div class="actions">' + parts.actHtml +
+            '<button class="del" title="Remove" onclick="deleteDl(' + dl.id + ')">&times;</button>' +
+          '</div>';
+        wireActions(el, dl.path || '');
+        list.prepend(el);
+        filterList();
+        return;
+      }}
+      const prevState = el.getAttribute('data-state');
+      if (prevState === 'downloading' && dl.state === 'downloading') {{
+        const pct = dl.total_bytes > 0 ? Math.min(100, (dl.received_bytes / dl.total_bytes) * 100) : 0;
+        const fill = el.querySelector('.fill');
+        if (fill) fill.style.width = pct.toFixed(1) + '%';
+        const sub = el.querySelector('.sub');
+        if (sub) {{
+          sub.textContent = dl.total_bytes > 0
+            ? fmtBytes(dl.received_bytes) + ' / ' + fmtBytes(dl.total_bytes) + ' (' + Math.round(pct) + '%)'
+            : fmtBytes(dl.received_bytes) + ' downloaded';
+        }}
+        return;
+      }}
+      el.setAttribute('data-state', dl.state);
+      const badge = el.querySelector('.badge');
+      if (badge) {{ badge.className = 'badge ' + parts.badgeCls; badge.textContent = parts.badgeTxt; }}
+      const pw = el.querySelector('.progress-wrap');
+      if (pw) pw.innerHTML = parts.progHtml;
+      const acts = el.querySelector('.actions');
+      if (acts) {{
+        acts.innerHTML = parts.actHtml + '<button class="del" title="Remove" onclick="deleteDl(' + dl.id + ')">&times;</button>';
+        wireActions(el, dl.path || '');
+      }}
+    }};
+    window.__removeDownload = function(id) {{
+      const el = document.getElementById('dl-' + id);
+      if (el) el.remove();
+      const list = document.getElementById('dl-list');
+      if (list && !list.querySelector('.item')) {{
+        list.innerHTML = '<div class="empty">No downloads yet. Press Ctrl+J anytime to open Downloads.</div>';
+      }}
+      filterList();
+    }};
+    window.__clearDownloads = function() {{
+      const list = document.getElementById('dl-list');
+      if (!list) return;
+      list.querySelectorAll('.item').forEach(el => {{
+        if (el.getAttribute('data-state') !== 'downloading') el.remove();
+      }});
+      if (!list.querySelector('.item')) {{
+        list.innerHTML = '<div class="empty">No downloads yet. Press Ctrl+J anytime to open Downloads.</div>';
+      }}
+      filterList();
+    }};
     function filterList() {{
       const q = (document.getElementById('q').value || '').trim().toLowerCase();
       let shown = 0;

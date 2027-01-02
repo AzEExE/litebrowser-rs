@@ -16,12 +16,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
+    ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
     ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile,
     ICoreWebView2Settings4, ICoreWebView2_13,
     ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
@@ -96,6 +96,21 @@ thread_local! {
 pub fn seed_download_id(max_existing_id: u64) {
     let next = max_existing_id.saturating_add(1).max(1);
     NEXT_DOWNLOAD_ID.fetch_max(next, Ordering::SeqCst);
+}
+
+/// Immediately cancels an active WebView2 download operation (aborting transfer and
+/// cleaning up the partial file). Returns `true` if an active download was found.
+pub fn cancel_active_download(dl_id: u64) -> bool {
+    ACTIVE_DOWNLOADS.with(|m| {
+        if let Some(op) = m.borrow_mut().remove(&dl_id) {
+            unsafe {
+                let _ = op.Cancel();
+            }
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Hardened + lean Chromium flags (0 MB extra RAM):
@@ -316,6 +331,15 @@ pub fn create_tab_webview(
                 return Ok(());
             };
             unsafe {
+                // Dark native default background prevents white flashes during page creation/navigation
+                if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+                    let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                        A: 255,
+                        R: 16,
+                        G: 16,
+                        B: 22,
+                    });
+                }
                 let _ = controller.SetBounds(bounds);
                 let _ = controller.SetIsVisible(visible);
                 let _ = controller.NotifyParentWindowPositionChanged();
