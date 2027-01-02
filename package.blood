@@ -1,6 +1,6 @@
 Package {
     name: "litebrowser_blood"
-    version: "0.1.4"
+    version: "0.1.4+1"
     entry: "litebrowser_blood.main"
     src: "src"
     windows: Windows {

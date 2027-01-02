@@ -198,9 +198,17 @@ static void save_vault_json(const char *json) {
 }
 
 static void json_append_escaped(char **buf, size_t *len, size_t *cap, const char *s) {
-    size_t need = strlen(s) * 2 + 16;
+    size_t need = strlen(s) * 6 + 16;
     if (*len + need >= *cap) { *cap = (*cap + need) * 2; *buf = (char *)realloc(*buf, *cap); }
-    for (const char *p = s; *p; p++) { if (*p == '"' || *p == '\\') (*buf)[(*len)++] = '\\'; (*buf)[(*len)++] = *p; }
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { (*buf)[(*len)++] = '\\'; (*buf)[(*len)++] = (char)c; }
+        else if (c == '\n') { (*buf)[(*len)++] = '\\'; (*buf)[(*len)++] = 'n'; }
+        else if (c == '\r') { (*buf)[(*len)++] = '\\'; (*buf)[(*len)++] = 'r'; }
+        else if (c == '\t') { (*buf)[(*len)++] = '\\'; (*buf)[(*len)++] = 't'; }
+        else if (c == '<')  { memcpy(*buf + *len, "\\u003c", 6); *len += 6; }
+        else if (c >= 0x20) { (*buf)[(*len)++] = (char)c; }
+    }
     (*buf)[*len] = 0;
 }
 
@@ -365,7 +373,7 @@ static void apply_app_identity(HWND hwnd) {
 #define WM_APP_VAULT_AUTH   (WM_APP + 66)
 #define WM_APP_UPDATE_STATE (WM_APP + 67)
 
-#define BLOOD_VERSION "0.1.4"
+#define BLOOD_VERSION "0.1.4.1"
 #define LBTB_MAGIC    0x4C425442UL
 
 enum {
@@ -674,7 +682,7 @@ static char *winhttp_get_ex(const char *url_utf8, size_t max_bytes, size_t *out_
     uc.dwStructSize = sizeof(uc); uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) { free(wurl); return NULL; }
     free(wurl);
-    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    HINTERNET ses = WinHttpOpen(L"LiteBrowserBlood/0.1.4.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
     if (!ses) return NULL;
     int rto = (max_bytes > 1024 * 1024) ? 20000 : 5000;
     WinHttpSetTimeouts(ses, 4000, 4000, 4000, rto);
@@ -1027,16 +1035,35 @@ static void apply_dark_to_tab(int idx) {
     ((HRESULT (STDMETHODCALLTYPE *)(void *, LPCWSTR, void *))vt[29])(t->webview, on ? L"if(window.__lbSetDark)window.__lbSetDark(true);" : L"if(window.__lbSetDark)window.__lbSetDark(false);", NULL);
 }
 
+static void buf_append_raw(char **buf, size_t *len, size_t *cap, const char *s) {
+    size_t sl = strlen(s);
+    if (*len + sl + 16 >= *cap) { *cap = (*cap + sl + 64) * 2; *buf = (char *)realloc(*buf, *cap); }
+    memcpy(*buf + *len, s, sl); *len += sl; (*buf)[*len] = 0;
+}
+
 static char *serialize_downloads_json(void) {
-    size_t cap = 4096 + (size_t)g_app.dl_count * 512;
-    char *buf = (char *)malloc(cap); size_t len = 0; buf[len++] = '[';
-    for (int i = 0; i < g_app.dl_count; i++) {
-        if (i > 0) buf[len++] = ',';
-        len += (size_t)_snprintf(buf + len, cap - len, "{\"filename\":\"%s\",\"url\":\"%s\",\"received\":%llu,\"total\":%llu,\"state\":\"%s\"}",
-            g_app.downloads[i].filename, g_app.downloads[i].url, (unsigned long long)g_app.downloads[i].received,
-            (unsigned long long)g_app.downloads[i].total, g_app.downloads[i].state);
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap); buf[0] = 0;
+    buf_append_raw(&buf, &len, &cap, "[");
+    for (int i = g_app.dl_count - 1; i >= 0; i--) {
+        if (i < g_app.dl_count - 1) buf_append_raw(&buf, &len, &cap, ",");
+        char num[160];
+        buf_append_raw(&buf, &len, &cap, "{\"idx\":");
+        _snprintf(num, sizeof(num), "%d", i);
+        buf_append_raw(&buf, &len, &cap, num);
+        buf_append_raw(&buf, &len, &cap, ",\"filename\":\"");
+        json_append_escaped(&buf, &len, &cap, g_app.downloads[i].filename);
+        buf_append_raw(&buf, &len, &cap, "\",\"url\":\"");
+        json_append_escaped(&buf, &len, &cap, g_app.downloads[i].url);
+        _snprintf(num, sizeof(num), "\",\"received\":%llu,\"total\":%llu,\"state\":\"",
+            (unsigned long long)g_app.downloads[i].received,
+            (unsigned long long)g_app.downloads[i].total);
+        buf_append_raw(&buf, &len, &cap, num);
+        json_append_escaped(&buf, &len, &cap, g_app.downloads[i].state);
+        buf_append_raw(&buf, &len, &cap, "\"}");
     }
-    buf[len++] = ']'; buf[len] = 0; return buf;
+    buf_append_raw(&buf, &len, &cap, "]");
+    return buf;
 }
 
 static void render_internal(int idx, const char *url) {
@@ -1424,6 +1451,7 @@ static HRESULT on_download_starting(void *ctx, void *sender, void *args) {
 
     if (g_app.dl_count < MAX_DOWNLOADS) {
         int di = g_app.dl_count++;
+        ZeroMemory(&g_app.downloads[di], sizeof(DlItem));
         strncpy(g_app.downloads[di].filename, fname, 255);
         strncpy(g_app.downloads[di].path, path, MAX_PATH - 1);
         strncpy(g_app.downloads[di].url, uri, 1023);

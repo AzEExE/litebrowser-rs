@@ -238,7 +238,7 @@ pub fn render_settings_html(cfg: litebrowser_blood.config.AppConfig, rule_count:
         <button class="primary" onclick="post({type:'register_default'})">Set as Default Browser</button>
       </div>
       <div class="row">
-        <div><label>Software Updates (Blood Edition v0.1.4)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
+        <div><label>Software Updates (Blood Edition v0.1.4.1)</label><div class="desc">Checks GitHub Releases for newer <code>blood-v*</code> builds (0 MB idle overhead)</div></div>
         <button onclick="post({type:'check_updates'})">Check for Updates</button>
       </div>
     </div>
@@ -537,6 +537,8 @@ pub fn render_passwords_html(entries_json: str) -> str {
     btn.textContent='Copied!';
     setTimeout(()=>btn.textContent='Copy Pass', 1100);
   };
+  function copyPw(i){ post({type:'copy_password', index:i}); }
+  function delPw(i){ post({type:'delete_password', index:i}); }
   function render(q){
     q=(q||'').toLowerCase();
     const list=document.getElementById('list');
@@ -545,7 +547,7 @@ pub fn render_passwords_html(entries_json: str) -> str {
       const hay=((p.name||'')+' '+(p.url||'')+' '+(p.username||'')).toLowerCase();
       if(q && !hay.includes(q)) return;
       n++;
-      html+='<div class="card"><div class="meta"><div class="site">'+esc(p.name||p.url)+'</div><div class="usr">'+esc(p.username)+' &middot; '+esc(p.url)+'</div><div class="pw" id="pw-sec-'+i+'" data-shown="0">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div></div><div class="acts"><button id="pw-rev-'+i+'" onclick="reqReveal('+i+')">Show</button><button onclick="copyUser(DATA['+i+'].username,this)">Copy User</button><button id="pw-cp-'+i+'" class="primary" onclick="post({type:\'copy_password\',index:'+i+'})">Copy Pass</button><button class="danger" onclick="post({type:\'delete_password\',index:'+i+'})">&times;</button></div></div>';
+      html+='<div class="card"><div class="meta"><div class="site">'+esc(p.name||p.url)+'</div><div class="usr">'+esc(p.username)+' &middot; '+esc(p.url)+'</div><div class="pw" id="pw-sec-'+i+'" data-shown="0">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div></div><div class="acts"><button id="pw-rev-'+i+'" onclick="reqReveal('+i+')">Show</button><button onclick="copyUser(DATA['+i+'].username,this)">Copy User</button><button id="pw-cp-'+i+'" class="primary" onclick="copyPw('+i+')">Copy Pass</button><button class="danger" onclick="delPw('+i+')">&times;</button></div></div>';
     });
     document.getElementById('hdr').textContent = 'Passwords (' + n + ')';
     list.innerHTML = html || '<div class="empty">No matching saved passwords.</div>';
@@ -571,7 +573,7 @@ pub fn render_downloads_html(downloads_json: str) -> str {
   .badge{font-size:11px;padding:2px 8px;border-radius:999px;font-weight:600}
   .ok{background:#163829;color:#52e3a0}.dl{background:#381622;color:#ff6d80}.err{background:#3a1d24;color:#ff8a96}
   .bar{height:5px;background:#262838;border-radius:999px;margin-top:6px;overflow:hidden}.fill{height:100%;background:linear-gradient(90deg,#c81b32,#38d996)}
-  .sub{font-size:12px;color:#8c8fa6;margin-top:4px;word-break:break-all}
+  .sub{font-size:12px;color:#8c8fa6;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .acts{display:flex;gap:6px;flex-shrink:0}
   button{background:#262838;border:1px solid #35384d;color:#ececf4;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer}
   button.danger{background:#3a1d24;border-color:#5b2833;color:#ff8a96}
@@ -586,6 +588,8 @@ pub fn render_downloads_html(downloads_json: str) -> str {
   function post(o){ if(window.chrome&&window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(o)); }
   function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
   function fmtB(b){ if(b>=1048576) return (b/1048576).toFixed(1)+' MB'; if(b>=1024) return (b/1024).toFixed(1)+' KB'; return b+' B'; }
+  function openDl(i){ post({type:'open_download', index:i}); }
+  function showDl(i){ post({type:'show_download', index:i}); }
   function render(q){
     q=(q||'').toLowerCase();
     let html='', n=0;
@@ -598,7 +602,8 @@ pub fn render_downloads_html(downloads_json: str) -> str {
       const lbl = done ? 'Downloaded' : (d.state === 'interrupted' ? 'Interrupted' : 'Downloading');
       const pct = d.total > 0 ? Math.min(100, Math.round(d.received * 100 / d.total)) : (done ? 100 : 0);
       const bar = done ? '' : '<div class="bar"><div class="fill" style="width:'+pct+'%"></div></div>';
-      const openBtns = done ? '<button onclick="post({type:\'open_download\',index:'+i+'})">Open</button><button onclick="post({type:\'show_download\',index:'+i+'})">Folder</button>' : '';
+      const di = (typeof d.idx === 'number') ? d.idx : i;
+      const openBtns = done ? '<button onclick="openDl('+di+')">Open</button><button onclick="showDl('+di+')">Folder</button>' : '';
       html += '<div class="card"><div class="meta"><div class="row1"><span class="name">'+esc(d.filename)+'</span><span class="badge '+cls+'">'+lbl+'</span></div>'+bar+'<div class="sub">'+fmtB(d.received||d.total||0)+' &mdash; '+esc(d.url)+'</div></div><div class="acts">'+openBtns+'</div></div>';
     });
     document.getElementById('hdr').textContent = 'Downloads (' + n + ')';
