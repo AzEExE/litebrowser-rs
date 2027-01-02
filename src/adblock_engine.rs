@@ -4,17 +4,29 @@ use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use adblock::Engine;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Fast 64-bit FNV-1a hash for compact sorted malware domain storage (~1.2 MB vs ~15 MB HashSet<String>).
+/// Fast 64-bit FNV-1a hash (ASCII-lowercased) for compact sorted malware domain & URL storage.
 #[inline]
-fn hash_domain(domain: &str) -> u64 {
+fn hash_ascii_lower(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in domain.bytes() {
+    for b in s.bytes() {
         h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Fast 64-bit FNV-1a hash (exact bytes) used for temporary rule deduplication during loading.
+#[inline]
+fn hash_exact(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
     h
@@ -182,6 +194,7 @@ const BUILTIN_STARTER_RULES: &str = r#"
 pub struct AdblockService {
     engine: Engine,
     malware_hashes: Vec<u64>,
+    malware_url_hashes: Vec<u64>,
     enabled: bool,
     malware_enabled: bool,
     total_blocked: u64,
@@ -195,10 +208,12 @@ impl AdblockService {
         malware_enabled: bool,
         initial_total_blocked: u64,
     ) -> Rc<RefCell<Self>> {
-        let (engine, malware_hashes, rule_count) = Self::build_engine_from_disk();
+        let (engine, malware_hashes, malware_url_hashes, rule_count) =
+            Self::build_engine_from_disk();
         Rc::new(RefCell::new(Self {
             engine,
             malware_hashes,
+            malware_url_hashes,
             enabled,
             malware_enabled,
             total_blocked: initial_total_blocked,
@@ -212,27 +227,65 @@ impl AdblockService {
     }
 
     pub fn is_malware_or_phishing(&self, url: &str) -> bool {
-        if !self.malware_enabled || self.malware_hashes.is_empty() {
+        if !self.malware_enabled {
             return false;
         }
-        let dom = extract_domain(url);
-        if dom.is_empty() {
-            return false;
-        }
-        if self.malware_hashes.binary_search(&hash_domain(&dom)).is_ok() {
-            return true;
-        }
-        // Check parent domain suffixes (e.g. sub.evil.com -> evil.com)
-        let mut rest = dom.as_str();
-        while let Some(dot) = rest.find('.') {
-            rest = &rest[dot + 1..];
-            if rest.contains('.')
-                && self
+        if !self.malware_hashes.is_empty() {
+            let dom = extract_domain(url);
+            if !dom.is_empty() {
+                if self
                     .malware_hashes
-                    .binary_search(&hash_domain(rest))
+                    .binary_search(&hash_ascii_lower(&dom))
                     .is_ok()
-            {
-                return true;
+                {
+                    return true;
+                }
+                // Check parent domain suffixes (e.g. sub.evil.com -> evil.com)
+                let mut rest = dom.as_str();
+                while let Some(dot) = rest.find('.') {
+                    rest = &rest[dot + 1..];
+                    if rest.contains('.')
+                        && self
+                            .malware_hashes
+                            .binary_search(&hash_ascii_lower(rest))
+                            .is_ok()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Compact O(log N) exact & prefix URL-path match for URLHaus rules (~390k rules in ~3 MB)
+        if !self.malware_url_hashes.is_empty() {
+            let after_scheme = url
+                .find("://")
+                .map(|i| &url[i + 3..])
+                .unwrap_or(url);
+            let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+            let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+            let trimmed = no_query.trim_end_matches('/');
+            if let Some(first_slash) = trimmed.find('/') {
+                let mut candidate = trimmed;
+                loop {
+                    if self
+                        .malware_url_hashes
+                        .binary_search(&hash_ascii_lower(candidate))
+                        .is_ok()
+                    {
+                        return true;
+                    }
+                    // Also check parent directory prefixes (e.g. host/dir/file -> host/dir),
+                    // stopping strictly BEFORE bare `host` so shared platforms like github.com
+                    // are NEVER blocked as a whole domain.
+                    let Some(last_slash) = candidate.rfind('/') else {
+                        break;
+                    };
+                    if last_slash <= first_slash {
+                        break;
+                    }
+                    candidate = &candidate[..last_slash];
+                }
             }
         }
         false
@@ -319,11 +372,12 @@ impl AdblockService {
         ))
     }
 
-    /// Reloads the adblock-rust Engine and compact hashed malware list from disk.
+    /// Reloads the adblock-rust Engine and compact hashed malware lists from disk.
     pub fn reload_from_disk(&mut self) {
-        let (new_engine, new_malware, count) = Self::build_engine_from_disk();
+        let (new_engine, new_malware, new_malware_urls, count) = Self::build_engine_from_disk();
         self.engine = new_engine;
         self.malware_hashes = new_malware;
+        self.malware_url_hashes = new_malware_urls;
         self.loaded_rule_count = count as u64;
     }
 
@@ -362,14 +416,29 @@ impl AdblockService {
         }
     }
 
-    fn build_engine_from_disk() -> (Engine, Vec<u64>, usize) {
+    fn build_engine_from_disk() -> (Engine, Vec<u64>, Vec<u64>, usize) {
         let mut filter_set = FilterSet::new(false);
         let mut malware_hashes: Vec<u64> = Vec::new();
+        let mut malware_url_hashes: Vec<u64> = Vec::new();
+        let mut seen_rules: HashSet<u64> = HashSet::with_capacity(65_536);
         let opts = ParseOptions::default();
         let mut rule_count = 0usize;
 
-        rule_count += BUILTIN_STARTER_RULES.lines().count();
-        filter_set.add_filter_list(BUILTIN_STARTER_RULES.to_string(), opts);
+        let mut dedup_buf = String::with_capacity(64 * 1024);
+        for line in BUILTIN_STARTER_RULES.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('!') {
+                continue;
+            }
+            if seen_rules.insert(hash_exact(t)) {
+                dedup_buf.push_str(t);
+                dedup_buf.push('\n');
+                rule_count += 1;
+            }
+        }
+        if !dedup_buf.is_empty() {
+            filter_set.add_filter_list(std::mem::take(&mut dedup_buf), opts);
+        }
 
         let dir = AppConfig::filters_dir();
         if let Ok(entries) = fs::read_dir(&dir) {
@@ -383,7 +452,6 @@ impl AdblockService {
                         .to_lowercase();
                     if let Ok(content) = fs::read_to_string(&path) {
                         if fname.contains("malware") || fname.contains("phishing") {
-                            let mut url_path_rules = String::new();
                             for line in content.lines() {
                                 let t = line.trim();
                                 if t.is_empty()
@@ -397,18 +465,23 @@ impl AdblockService {
                                 let without_opts = t.split('$').next().unwrap_or(t).trim();
                                 let bare = without_opts
                                     .trim_start_matches("||")
-                                    .trim_end_matches('^');
+                                    .trim_end_matches('^')
+                                    .trim_end_matches('/');
+                                if bare.is_empty() || bare.contains('*') {
+                                    continue;
+                                }
 
-                                // CRITICAL: Never strip paths (`/foo/bar.exe`) down to the bare
-                                // domain! URLHaus lists specific malicious file URLs hosted on
-                                // shared platforms like github.com or drive.google.com — stripping
-                                // the path would falsely block the entire platform.
-                                // Route path/query rules to adblock-rust (exact URL matching),
-                                // and only add pure whole-domain entries to `malware_hashes`.
-                                if bare.contains('/') || bare.contains('?') || bare.contains(':') {
-                                    url_path_rules.push_str(t);
-                                    url_path_rules.push('\n');
-                                    rule_count += 1;
+                                // Route path rules (e.g. `github.com/attacker/payload.exe`) into
+                                // our compact 8-byte hashed URL table (~3 MB for 390k rules vs
+                                // ~50 MB in adblock-rust) — never stripping them to bare domains!
+                                if bare.contains('/') {
+                                    let no_q = bare.split('?').next().unwrap_or(bare).trim_end_matches('/');
+                                    if no_q.contains('/') && no_q.len() < 512 {
+                                        malware_url_hashes.push(hash_ascii_lower(no_q));
+                                    }
+                                    continue;
+                                }
+                                if bare.contains('?') || bare.contains(':') {
                                     continue;
                                 }
                                 let is_valid_host = bare.contains('.')
@@ -417,27 +490,46 @@ impl AdblockService {
                                         b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
                                     });
                                 if is_valid_host {
-                                    malware_hashes.push(hash_domain(bare));
+                                    malware_hashes.push(hash_ascii_lower(bare));
                                 }
                             }
-                            if !url_path_rules.is_empty() {
-                                filter_set.add_filter_list(url_path_rules, opts);
-                            }
                         } else {
-                            rule_count += content.lines().count();
-                            filter_set.add_filter_list(content, opts);
+                            // Deduplicate identical rules across overlapping filter lists
+                            // (EasyList, EasyPrivacy, uBlock, AdGuard, HaGeZi) to cut shell RAM
+                            let mut cleaned = String::with_capacity(content.len() / 2);
+                            for line in content.lines() {
+                                let t = line.trim();
+                                if t.is_empty() || t.starts_with('!') || t.starts_with("[Adblock") {
+                                    continue;
+                                }
+                                if seen_rules.insert(hash_exact(t)) {
+                                    cleaned.push_str(t);
+                                    cleaned.push('\n');
+                                    rule_count += 1;
+                                }
+                            }
+                            if !cleaned.is_empty() {
+                                filter_set.add_filter_list(cleaned, opts);
+                            }
                         }
                     }
                 }
             }
         }
+        drop(seen_rules);
 
         malware_hashes.sort_unstable();
         malware_hashes.dedup();
         malware_hashes.shrink_to_fit();
-        rule_count += malware_hashes.len();
+
+        malware_url_hashes.sort_unstable();
+        malware_url_hashes.dedup();
+        malware_url_hashes.shrink_to_fit();
+
+        rule_count += malware_hashes.len() + malware_url_hashes.len();
 
         let engine = Engine::new_with_filter_set(filter_set);
-        (engine, malware_hashes, rule_count)
+        crate::memory::trim_current_process_working_set();
+        (engine, malware_hashes, malware_url_hashes, rule_count)
     }
 }

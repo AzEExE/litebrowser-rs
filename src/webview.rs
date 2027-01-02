@@ -20,11 +20,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile,
     ICoreWebView2Settings4, ICoreWebView2_13,
-    ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+    ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4,
+    ICoreWebView2_8, COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE,
+    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
     COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
     COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
@@ -115,12 +116,14 @@ pub fn cancel_active_download(dl_id: u64) -> bool {
 
 /// Hardened + lean Chromium flags (0 MB extra RAM):
 /// - Strips Edge bloat, telemetry, sync, shopping, domain reliability
+/// - Disables Back/Forward Cache & idle Spare Renderer so old pages don't hoard RAM across sessions
 /// - Prevents WebRTC local IP leaks and `<a ping>` tracking beacons
 /// - Allows WebView2 Component Updater (Widevine / PlayReady DRM) to work cleanly
 /// - Caps disk cache at 50 MB
 const LEAN_BROWSER_ARGS: &str = concat!(
     "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,msEdgeShopping,",
-    "msEdgeCollections,Translate,InterestFeedContentSuggestions,OptimizationHints ",
+    "msEdgeCollections,Translate,InterestFeedContentSuggestions,OptimizationHints,",
+    "BackForwardCache,SpareRendererForSitePerProcess ",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp ",
     "--disable-hyperlink-auditing ",
     "--disable-domain-reliability ",
@@ -172,6 +175,10 @@ pub enum WebViewEvent {
         playing: bool,
         muted: bool,
     },
+    PipStateChanged {
+        tab_id: u64,
+        active: bool,
+    },
     FaviconReady {
         tab_id: u64,
         hbitmap_raw: isize,
@@ -221,6 +228,7 @@ impl WebViewEvent {
             | WebViewEvent::OpenNewTab { tab_id, .. }
             | WebViewEvent::WebMessage { tab_id, .. }
             | WebViewEvent::AudioStateChanged { tab_id, .. }
+            | WebViewEvent::PipStateChanged { tab_id, .. }
             | WebViewEvent::FaviconReady { tab_id, .. }
             | WebViewEvent::DownloadUpdated { tab_id, .. }
             | WebViewEvent::DownloadConfirmRequested { tab_id, .. }
@@ -1095,7 +1103,33 @@ pub fn show_webview(controller: &ICoreWebView2Controller, bounds: RECT, focus: b
     }
 }
 
+/// Hints WebView2/Chromium to aggressively shed V8/Blink/image caches (`low = true`)
+/// or run at full normal speed (`low = false`). Never call with `low = true` on
+/// an active, audio-playing, or Picture-in-Picture tab!
+pub fn set_webview_memory_low(webview: &ICoreWebView2, low: bool) {
+    if let Ok(wv19) = webview.cast::<ICoreWebView2_19>() {
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        unsafe {
+            let _ = wv19.SetMemoryUsageTargetLevel(level);
+        }
+    }
+}
+
+/// Non-destructive memory purge for idle background tabs: switches WebView2 to LOW
+/// memory target and triggers a V8 garbage collection without reloading or breaking state.
+pub fn purge_webview_memory(webview: &ICoreWebView2) {
+    set_webview_memory_low(webview, true);
+    unsafe {
+        let _ = webview.CallDevToolsProtocolMethod(w!("HeapProfiler.collectGarbage"), w!("{}"), None);
+    }
+}
+
 pub fn soft_sleep_webview(webview: &ICoreWebView2, controller: &ICoreWebView2Controller) {
+    set_webview_memory_low(webview, true);
     unsafe {
         let _ = controller.SetIsVisible(false);
         if let Ok(wv3) = webview.cast::<ICoreWebView2_3>() {
@@ -1106,6 +1140,7 @@ pub fn soft_sleep_webview(webview: &ICoreWebView2, controller: &ICoreWebView2Con
 }
 
 pub fn resume_webview(webview: &ICoreWebView2, controller: &ICoreWebView2Controller, bounds: RECT) {
+    set_webview_memory_low(webview, false);
     unsafe {
         if let Ok(wv3) = webview.cast::<ICoreWebView2_3>() {
             let _ = wv3.Resume();
@@ -1187,16 +1222,20 @@ pub fn toggle_reader_mode(webview: &ICoreWebView2) {
 /// Runs `await best.requestPictureInPicture()` via CDP `Runtime.evaluate` with
 /// `userGesture: true` + `awaitPromise: true` BEFORE hiding `prev_controller`,
 /// so Chromium's PiP window attaches while the document is still visible.
-/// Only hides `prev_controller` once the promise settles (and only if `prev_tab_id`
-/// is still not the active tab).
+/// Reports `PipStateChanged { active: true }` if PiP is active (keeping the tab
+/// at NORMAL memory target so video never breaks), otherwise switches the now-hidden
+/// background tab to LOW memory target.
 pub fn try_enter_pip_then_hide(
     webview: &ICoreWebView2,
     prev_controller: ICoreWebView2Controller,
     prev_tab_id: u64,
     active_tab_id: Rc<std::cell::Cell<u64>>,
+    owner_hwnd: Rc<Cell<isize>>,
+    events: EventQueue,
 ) {
     const ENTER_PIP_EXPR: &str = r#"(async function(){
-        if (!document.pictureInPictureEnabled || document.pictureInPictureElement) return;
+        if (!document.pictureInPictureEnabled) return "no_pip";
+        if (document.pictureInPictureElement) return "pip_active";
         function collectVideos(doc, out) {
             try {
                 doc.querySelectorAll('video').forEach(v => out.push(v));
@@ -1218,27 +1257,53 @@ pub fn try_enter_pip_then_hide(
         if (best) {
             try { best.disablePictureInPicture = false; } catch(_) {}
             try { await best.requestPictureInPicture(); } catch(_) {}
+            if (document.pictureInPictureElement) return "pip_active";
         }
+        return "no_pip";
     })()"#;
 
     let params = serde_json::json!({
         "expression": ENTER_PIP_EXPR,
         "userGesture": true,
-        "awaitPromise": true
+        "awaitPromise": true,
+        "returnByValue": true
     })
     .to_string();
     let method = HSTRING::from("Runtime.evaluate");
     let params_h = HSTRING::from(params);
     let active_cb = Rc::clone(&active_tab_id);
     let ctrl_cb = prev_controller.clone();
-    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
-        if active_cb.get() != prev_tab_id {
-            unsafe {
-                let _ = ctrl_cb.SetIsVisible(false);
+    let wv_cb = webview.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |_, result_json| {
+            let pip_active = result_json.contains("pip_active");
+            if pip_active {
+                // Keep PiP tab at NORMAL memory level so video playback never stalls/breaks
+                set_webview_memory_low(&wv_cb, false);
+                events.borrow_mut().push(WebViewEvent::PipStateChanged {
+                    tab_id: prev_tab_id,
+                    active: true,
+                });
+                unsafe {
+                    let _ = PostMessageW(
+                        owner_hwnd_val(&owner_hwnd),
+                        WM_APP_TAB_UPDATED,
+                        WPARAM(prev_tab_id as usize),
+                        LPARAM(0),
+                    );
+                }
             }
-        }
-        Ok(())
-    }));
+            if active_cb.get() != prev_tab_id {
+                unsafe {
+                    let _ = ctrl_cb.SetIsVisible(false);
+                }
+                if !pip_active {
+                    set_webview_memory_low(&wv_cb, true);
+                }
+            }
+            Ok(())
+        },
+    ));
     unsafe {
         if webview
             .CallDevToolsProtocolMethod(&method, &params_h, &handler)

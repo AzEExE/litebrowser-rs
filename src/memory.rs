@@ -4,9 +4,13 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Memory::{
+    SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA,
 };
 
 #[repr(C)]
@@ -160,6 +164,76 @@ pub fn sample_memory_stats(webview_browser_pid: u32) -> MemoryStats {
         MemoryStats {
             shell_mb: shell_bytes as f64 / (1024.0 * 1024.0),
             webview_mb: webview_bytes as f64 / (1024.0 * 1024.0),
+        }
+    }
+}
+
+/// Gently asks Windows to release cold/unused working-set pages for our Rust shell
+/// (e.g. right after adblock filter loading or closing tabs).
+pub fn trim_current_process_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+/// Releases cold working-set pages for our Rust shell and (optionally) WebView2 child
+/// processes. When `shell_only` is true (e.g. while a video or PiP session is active),
+/// WebView2 renderers/GPU are left completely untouched so playback never stutters.
+pub fn trim_idle_working_sets(webview_browser_pid: u32, shell_only: bool) {
+    trim_current_process_working_set();
+    if shell_only || webview_browser_pid == 0 {
+        return;
+    }
+    unsafe {
+        let my_pid = GetCurrentProcessId();
+        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    children_map
+                        .entry(entry.th32ParentProcessID)
+                        .or_default()
+                        .push(entry.th32ProcessID);
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: Vec<u32> = vec![webview_browser_pid];
+        visited.insert(my_pid);
+        while let Some(pid) = queue.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            if let Ok(h) = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                let _ = SetProcessWorkingSetSizeEx(
+                    h,
+                    usize::MAX,
+                    usize::MAX,
+                    SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                );
+                let _ = CloseHandle(h);
+            }
+            if let Some(kids) = children_map.get(&pid) {
+                queue.extend(kids.iter().copied());
+            }
         }
     }
 }

@@ -26,7 +26,9 @@ use crate::importer::{
     detect_installed_browsers, import_browser_bookmarks, import_browser_history,
     import_html_bookmarks, import_passwords_csv, parse_netscape_cookies, pick_open_file,
 };
-use crate::memory::{disable_eco_qos, sample_memory_stats, MemoryStats};
+use crate::memory::{
+    disable_eco_qos, sample_memory_stats, trim_idle_working_sets, MemoryStats,
+};
 use crate::pip_group::{
     adopt_pip_windows, apply_app_identity_to_window, init_app_user_model_id,
 };
@@ -42,10 +44,10 @@ use crate::vault::{
 };
 use crate::webview::{
     apply_dark_mode_live, attach_download_tracking, cancel_active_download, create_tab_webview,
-    import_netscape_cookies, init_webview_environment, navigate_or_internal, resume_webview,
-    seed_download_id, show_webview, soft_sleep_webview, sync_adblock_resource_filters,
-    toggle_reader_mode, toggle_tab_mute, try_enter_pip_then_hide, try_exit_pip_on_focus,
-    EventQueue, WebViewEvent, SHORTCUT_BACK,
+    import_netscape_cookies, init_webview_environment, navigate_or_internal, purge_webview_memory,
+    resume_webview, seed_download_id, set_webview_memory_low, show_webview, soft_sleep_webview,
+    sync_adblock_resource_filters, toggle_reader_mode, toggle_tab_mute, try_enter_pip_then_hide,
+    try_exit_pip_on_focus, EventQueue, WebViewEvent, SHORTCUT_BACK,
     SHORTCUT_CLOSE_TAB, SHORTCUT_COMMAND_PALETTE, SHORTCUT_DOWNLOADS, SHORTCUT_FIND,
     SHORTCUT_FOCUS_OMNIBOX, SHORTCUT_FORWARD, SHORTCUT_HISTORY, SHORTCUT_NEW_PRIVATE_TAB,
     SHORTCUT_NEW_TAB, SHORTCUT_NEXT_TAB, SHORTCUT_PREV_TAB, SHORTCUT_READER_MODE, SHORTCUT_RELOAD,
@@ -98,7 +100,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
     GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed,
     KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
@@ -107,7 +109,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IMAGE_ICON, LBN_DBLCLK,
     LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LR_DEFAULTCOLOR, LWA_ALPHA, MSG, NCCALCSIZE_PARAMS,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
     WA_INACTIVE, WINDOWPLACEMENT, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
@@ -549,6 +551,7 @@ struct BrowserApp {
     icon_small_raw: isize,
     adopted_pip_hwnds: std::collections::HashSet<isize>,
     pip_adopt_ticks: u8,
+    was_minimized: bool,
     download_unread_dot: bool,
     download_shake_start: Option<Instant>,
     download_popup_id: Option<u64>,
@@ -859,6 +862,7 @@ impl BrowserApp {
             icon_small_raw,
             adopted_pip_hwnds: std::collections::HashSet::new(),
             pip_adopt_ticks: 0,
+            was_minimized: false,
             download_unread_dot: false,
             download_shake_start: None,
             download_popup_id: None,
@@ -2502,6 +2506,8 @@ impl BrowserApp {
                             ctrl.clone(),
                             tab.id,
                             Rc::clone(&self.active_tab_id),
+                            Rc::clone(&tab.owner_hwnd),
+                            Rc::clone(&self.events),
                         );
                         pip_triggered = true;
                         continue;
@@ -2511,6 +2517,11 @@ impl BrowserApp {
             if let Some(ctrl) = &tab.controller {
                 unsafe {
                     let _ = ctrl.SetIsVisible(false);
+                }
+            }
+            if !tab.is_playing_audio && !tab.in_pip && tab.state == TabState::Active {
+                if let Some(wv) = &tab.webview {
+                    set_webview_memory_low(wv, true);
                 }
             }
         }
@@ -2621,8 +2632,14 @@ impl BrowserApp {
                             ctrl.clone(),
                             prev.id,
                             Rc::clone(&self.active_tab_id),
+                            Rc::clone(&prev.owner_hwnd),
+                            Rc::clone(&self.events),
                         );
                         deferred_hide_idx = Some(prev_idx);
+                    }
+                } else if !prev.is_playing_audio && !prev.in_pip && prev.state == TabState::Active {
+                    if let Some(wv) = &prev.webview {
+                        set_webview_memory_low(wv, true);
                     }
                 }
             }
@@ -2640,12 +2657,17 @@ impl BrowserApp {
         let need_recreate = {
             let tab = &mut self.tabs[index];
             tab.last_active = Instant::now();
+            tab.mem_purged = false;
             match tab.state {
                 TabState::Active => {
+                    if let Some(wv) = &tab.webview {
+                        set_webview_memory_low(wv, false);
+                    }
                     if let Some(ctrl) = &tab.controller {
                         show_webview(ctrl, bounds, true);
                     }
                     if prev_idx != index {
+                        tab.in_pip = false;
                         if let Some(wv) = &tab.webview {
                             try_exit_pip_on_focus(wv);
                         }
@@ -2656,6 +2678,7 @@ impl BrowserApp {
                     if let (Some(wv), Some(ctrl)) = (&tab.webview, &tab.controller) {
                         resume_webview(wv, ctrl, bounds);
                         if prev_idx != index {
+                            tab.in_pip = false;
                             try_exit_pip_on_focus(wv);
                         }
                     }
@@ -2663,6 +2686,7 @@ impl BrowserApp {
                     None
                 }
                 TabState::HardDiscarded => {
+                    tab.in_pip = false;
                     tab.state = TabState::Active;
                     Some((tab.id, tab.url.clone(), tab.is_private))
                 }
@@ -2754,6 +2778,11 @@ impl BrowserApp {
         }
         let next_idx = self.active_tab;
         self.switch_to_tab(next_idx);
+        let has_media = self.tabs.iter().any(|t| t.is_playing_audio || t.in_pip);
+        trim_idle_working_sets(
+            self.webview_browser_pid.load(Ordering::Relaxed),
+            has_media,
+        );
     }
 
     fn reopen_closed_tab(&mut self) {
@@ -2796,7 +2825,7 @@ impl BrowserApp {
     fn sleep_all_background_tabs(&mut self, hard: bool) {
         let mut count = 0usize;
         for i in 0..self.tabs.len() {
-            if i == self.active_tab || self.tabs[i].is_playing_audio {
+            if i == self.active_tab || self.tabs[i].is_playing_audio || self.tabs[i].in_pip {
                 continue;
             }
             if hard {
@@ -2809,6 +2838,11 @@ impl BrowserApp {
                 count += 1;
             }
         }
+        let has_media = self.tabs.iter().any(|t| t.is_playing_audio || t.in_pip);
+        trim_idle_working_sets(
+            self.webview_browser_pid.load(Ordering::Relaxed),
+            has_media,
+        );
         if hard {
             self.set_toast(format!("Discarded {} tab(s)", count));
         } else {
@@ -2816,7 +2850,52 @@ impl BrowserApp {
         }
     }
 
+    fn on_window_minimized(&mut self) {
+        self.was_minimized = true;
+        let has_media = self.tabs.iter().any(|t| t.is_playing_audio || t.in_pip);
+        for tab in &mut self.tabs {
+            // Never throttle or purge a tab that is playing audio or hosting a live PiP video!
+            if tab.is_playing_audio || tab.in_pip || tab.state != TabState::Active {
+                continue;
+            }
+            if let Some(wv) = &tab.webview {
+                purge_webview_memory(wv);
+                tab.mem_purged = true;
+            }
+        }
+        trim_idle_working_sets(
+            self.webview_browser_pid.load(Ordering::Relaxed),
+            has_media,
+        );
+    }
+
+    fn on_window_restored(&mut self) {
+        if !self.was_minimized {
+            return;
+        }
+        self.was_minimized = false;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.mem_purged = false;
+            if tab.state == TabState::Active {
+                if let Some(wv) = &tab.webview {
+                    set_webview_memory_low(wv, false);
+                }
+            }
+        }
+    }
+
     fn check_auto_sleep(&mut self) {
+        // Prune closed PiP windows; if none remain alive and adoption isn't pending, clear `in_pip`.
+        unsafe {
+            self.adopted_pip_hwnds
+                .retain(|&raw| IsWindow(HWND(raw as _)).as_bool());
+        }
+        if self.adopted_pip_hwnds.is_empty() && self.pip_adopt_ticks == 0 {
+            for t in &mut self.tabs {
+                t.in_pip = false;
+            }
+        }
+
         let (soft_secs, hard_secs) = {
             let cfg = self.config.borrow();
             if cfg.low_ram_mode {
@@ -2826,16 +2905,33 @@ impl BrowserApp {
             }
         };
         let now = Instant::now();
+        let mut purged_any = false;
         for i in 0..self.tabs.len() {
-            if i == self.active_tab || self.tabs[i].is_playing_audio {
+            if i == self.active_tab || self.tabs[i].is_playing_audio || self.tabs[i].in_pip {
                 continue;
             }
             let idle = now.duration_since(self.tabs[i].last_active).as_secs();
             if idle >= hard_secs && self.tabs[i].state != TabState::HardDiscarded {
                 self.hard_discard_tab(i);
+                purged_any = true;
             } else if idle >= soft_secs && self.tabs[i].state == TabState::Active {
                 self.soft_sleep_tab(i);
+                purged_any = true;
+            } else if idle >= 45 && self.tabs[i].state == TabState::Active && !self.tabs[i].mem_purged
+            {
+                if let Some(wv) = &self.tabs[i].webview {
+                    purge_webview_memory(wv);
+                }
+                self.tabs[i].mem_purged = true;
+                purged_any = true;
             }
+        }
+        if purged_any {
+            let has_media = self.tabs.iter().any(|t| t.is_playing_audio || t.in_pip);
+            trim_idle_working_sets(
+                self.webview_browser_pid.load(Ordering::Relaxed),
+                has_media,
+            );
         }
     }
 
@@ -2853,7 +2949,10 @@ impl BrowserApp {
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                *i != self.active_tab && t.state == TabState::Active && !t.is_playing_audio
+                *i != self.active_tab
+                    && t.state == TabState::Active
+                    && !t.is_playing_audio
+                    && !t.in_pip
             })
             .min_by_key(|(_, t)| t.last_active)
             .map(|(i, _)| i);
@@ -2865,7 +2964,12 @@ impl BrowserApp {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(i, t)| *i != self.active_tab && t.state == TabState::SoftSlept)
+            .filter(|(i, t)| {
+                *i != self.active_tab
+                    && t.state == TabState::SoftSlept
+                    && !t.is_playing_audio
+                    && !t.in_pip
+            })
             .min_by_key(|(_, t)| t.last_active)
             .map(|(i, _)| i);
         if let Some(idx) = oldest_slept {
@@ -3712,9 +3816,28 @@ impl BrowserApp {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.is_playing_audio = playing;
                         tab.is_muted = muted;
+                        if playing {
+                            if let Some(wv) = &tab.webview {
+                                set_webview_memory_low(wv, false);
+                            }
+                        }
                         need_repaint = true;
                     }
                     if playing {
+                        self.schedule_pip_adoption();
+                    }
+                }
+                WebViewEvent::PipStateChanged { tab_id, active } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.in_pip = active;
+                        if active {
+                            tab.mem_purged = false;
+                            if let Some(wv) = &tab.webview {
+                                set_webview_memory_low(wv, false);
+                            }
+                        }
+                    }
+                    if active {
                         self.schedule_pip_adoption();
                     }
                 }
@@ -7363,6 +7486,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SIZE => {
             app.hide_popups();
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                app.on_window_minimized();
+            } else if wparam.0 == SIZE_RESTORED as usize || wparam.0 == SIZE_MAXIMIZED as usize {
+                app.on_window_restored();
+            }
             app.update_layout();
             app.repaint();
             LRESULT(0)

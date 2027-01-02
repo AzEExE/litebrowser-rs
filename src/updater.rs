@@ -7,7 +7,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const CURRENT_VERSION: &str = "0.1.9.1";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/AzEExE/litebrowser-rs/releases/latest";
 
